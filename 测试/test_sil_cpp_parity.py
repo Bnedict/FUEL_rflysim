@@ -255,6 +255,61 @@ class TestSilCppParity(unittest.TestCase):
         finally:
             planner_py.shutdown()
 
+    def test_tangent_yaw_contract_prefers_observable_viewpoint_and_avoids_blind_revisit(self):
+        from sil_realflight_node import trajectory_yaw_reference
+
+        # Build a corridor with:
+        # 1) A side-blind frontier on the north wall of an east-west corridor (y = -0.5)
+        # 2) A head-on frontier directly ahead to the north-west that IS tangent-observable
+        g, _ = _make_grid(size_m=6.0, res=0.05, seed=7)
+        g.s['yaw_planner'] = {'enabled': False, 'max_rate_rad_s': 1.0, 'max_acc_rad_s2': 1.5}
+        g.g[:, :] = 0
+        # Narrow east-west corridor along y in [-1.2, -0.2] (x in [-0.5, 2.6]) with a wall separating y >= -0.2
+        nx, ny = g.g.shape
+        x_coords = g.lo[0] + (np.arange(nx) + 0.5) * g.res
+        y_coords = g.lo[1] + (np.arange(ny) + 0.5) * g.res
+        X, Y = np.meshgrid(x_coords, y_coords, indexing='ij')
+        # Wall between y = -0.15 and y = 0.25 for x in [0.6, 2.0]
+        g.g[(X >= 0.6) & (X <= 2.0) & (Y >= -0.15) & (Y <= 0.25)] = 1
+        # Frontier A (east side-blind): unknown alcove north of east end (x in [2.1, 2.8], y in [0.4, 1.5])
+        g.g[(X >= 2.1) & (X <= 2.8) & (Y >= 0.4) & (Y <= 1.5)] = -1
+        # Frontier B (head-on observable): unknown region directly west/north-west (x in [-2.8, -1.8], y in [-0.6, 0.6])
+        g.g[(X >= -2.8) & (X <= -1.8) & (Y >= -0.6) & (Y <= 0.6)] = -1
+        g.version += 1
+        g._safe_cache = None
+        g._esdf_obs_cache = None
+
+        # Mark the east corridor as already visited once (simulating first pass)
+        g.visits[(X >= 1.5) & (X <= 2.6) & (Y >= -1.0) & (Y <= 0.1)] = 2
+
+        parent, _ = g.routes([0.0, -0.5])
+        chosen = g.policy.choose(g, [0.0, -0.5], parent)
+        self.assertIsNotNone(chosen)
+        # Must select a tangent-observable viewpoint instead of bouncing back to a blind revisited side wall
+        self.assertTrue(g.policy.selected_tour[0].get('tangent_observable', False))
+
+        # Verify trajectory_yaw_reference stays tangent-locked while moving, glances at target_yaw when stopped
+        class _DummyTraj:
+            yaw_trajectory = None
+            target_yaw = 1.57
+            def sample(self, t):
+                if t < 1.0:
+                    return np.array([0.0, 0.0, 1.0]), np.array([0.5, 0.0, 0.0]), np.zeros(3)
+                return np.array([1.0, 0.0, 1.0]), np.array([0.0, 0.0, 0.0]), np.zeros(3)
+
+        cmd_move, _, _, _ = trajectory_yaw_reference(_DummyTraj(), 0.5, 0.0, 0.0, 0.02, 0.01, rate_limit=1.0)
+        self.assertAlmostEqual(cmd_move, 0.0, places=3)
+        cmd_stop, _, _, _ = trajectory_yaw_reference(_DummyTraj(), 1.5, 0.0, 0.0, 0.02, 0.01, rate_limit=1.0)
+        self.assertGreater(cmd_stop, 0.005)
+
+        # Verify to_thread_snapshot reuses cached esdf_obs
+        _ = g.esdf_obs()
+        snap = g.to_thread_snapshot()
+        self.assertIsNotNone(snap.get('esdf_obs_cache'))
+        g2 = RealFlightSilGrid.from_thread_snapshot(snap)
+        self.assertEqual(g2._esdf_obs_ver, g2.version)
+        self.assertIsNotNone(g2._esdf_obs_cache)
+
 
 if __name__ == '__main__':
     unittest.main()

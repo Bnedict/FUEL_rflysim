@@ -395,12 +395,16 @@ def _worker_build_handover_body(payload, snap, started):
         # FUEL time_lb yaw-translation synchronization for significant turns (> 30 deg).
         yaw0 = (float(start_yaw) if start_yaw is not None
                 else (math.atan2(win_v[1], win_v[0]) if v_spd > 1e-6 else None))
+        yaw_planner_on = bool((payload.get('yaw_planner') or {}).get('enabled', False))
         min_dur = 0.0
         if trajectory_type == 'bspline' and yaw0 is not None:
             leg0_yaw = math.atan2(d0[1], d0[0])
-            d_end = points[-1][:2] - points[-2][:2]
-            end_yaw = math.atan2(d_end[1], d_end[0]) if float(np.linalg.norm(d_end)) > 1e-6 else leg0_yaw
-            dyaw = max(abs(wrap(leg0_yaw - yaw0)), abs(wrap(end_yaw - yaw0)))
+            if yaw_planner_on:
+                d_end = points[-1][:2] - points[-2][:2]
+                end_yaw = math.atan2(d_end[1], d_end[0]) if float(np.linalg.norm(d_end)) > 1e-6 else leg0_yaw
+                dyaw = max(abs(wrap(leg0_yaw - yaw0)), abs(wrap(end_yaw - yaw0)))
+            else:
+                dyaw = abs(wrap(leg0_yaw - yaw0))
             if dyaw > math.radians(30.0):
                 yaw_rate_sync = max(0.35, float((payload.get('yaw_planner') or {}).get('max_rate_rad_s', 0.85)))
                 min_dur = min(3.5, dyaw / yaw_rate_sync)

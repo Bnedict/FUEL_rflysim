@@ -211,7 +211,12 @@ def trajectory_yaw_reference(traj, elapsed, measured, previous, delta_s, pose_ag
         wanted, rate, acceleration = curve.sample(elapsed)
     else:
         velocity = traj.sample(elapsed)[1][:2]
-        wanted = math.atan2(velocity[1], velocity[0]) if np.linalg.norm(velocity) > 0.035 else previous
+        if np.linalg.norm(velocity) > 0.035:
+            wanted = math.atan2(velocity[1], velocity[0])
+        elif getattr(traj, 'target_yaw', None) is not None:
+            wanted = float(traj.target_yaw)
+        else:
+            wanted = previous
         rate = acceleration = 0.0
     command = heading_reference(measured, wanted, previous, delta_s, pose_age, rate=rate_limit, lead=0.35)
     limited = curve is not None and abs(wrap(command - wanted)) > 0.005

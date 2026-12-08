@@ -983,6 +983,13 @@ class RealFlightSilGrid:
 
     def to_thread_snapshot(self):
         """Zero-pickle read-only snapshot for in-process GIL-free C++ worker thread."""
+        esdf_cache = None
+        if self._esdf_obs_ver == self.version and self._esdf_obs_cache is not None:
+            esdf_cache = (
+                self._esdf_obs_cache[0].copy(),
+                self._esdf_obs_cache[1].copy(),
+                self._esdf_obs_cache[2].copy(),
+            )
         return {
             'settings': dict(self.s),
             'bounds': list(self.bounds),
@@ -993,6 +1000,7 @@ class RealFlightSilGrid:
             'cover': self.cover.copy(),
             'visits': self.visits.copy(),
             'safe_mask': self.safe().copy(),
+            'esdf_obs_cache': esdf_cache,
             'version': self.version,
             'cover_version': self.cover_version,
             'pure_exploration': self.pure_exploration,
@@ -1020,6 +1028,9 @@ class RealFlightSilGrid:
         grid._obs_safe_mask_in_sil = snap['safe_mask']
         grid.version = int(snap['version'])
         grid.cover_version = int(snap['cover_version'])
+        if snap.get('esdf_obs_cache') is not None:
+            grid._esdf_obs_cache = snap['esdf_obs_cache']
+            grid._esdf_obs_ver = grid.version
         grid.pure_exploration = bool(snap['pure_exploration'])
         grid.policy.decisions = int(snap['decisions'])
         grid.policy.attempts = list(snap['attempts'])

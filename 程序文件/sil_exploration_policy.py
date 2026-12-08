@@ -971,6 +971,38 @@ class FrontierPolicy:
         return np.array([cdx, cdy])
 
     @staticmethod
+    def _arrival_yaw_from_prev(g, cell, prev, origin, ny, lookback_m=0.50):
+        """Trace geodesic prev chain back from cell to estimate true corridor arrival tangent."""
+        if prev is None:
+            return None
+        target_idx = cell[0] * ny + cell[1]
+        if target_idx == origin or int(prev[target_idx]) == -1:
+            return None
+        res = float(g.res)
+        lo0, lo1 = float(g.lo[0]), float(g.lo[1])
+        tx = lo0 + (cell[0] + 0.5) * res
+        ty = lo1 + (cell[1] + 0.5) * res
+        lim2 = float(lookback_m) * float(lookback_m)
+        cur = int(prev[target_idx])
+        chosen = cur
+        while cur != -1:
+            chosen = cur
+            cx = cur // ny
+            cy = cur - cx * ny
+            dx = tx - (lo0 + (cx + 0.5) * res)
+            dy = ty - (lo1 + (cy + 0.5) * res)
+            if dx * dx + dy * dy >= lim2 or cur == origin:
+                break
+            cur = int(prev[cur])
+        cx = chosen // ny
+        cy = chosen - cx * ny
+        adx = tx - (lo0 + (cx + 0.5) * res)
+        ady = ty - (lo1 + (cy + 0.5) * res)
+        if adx * adx + ady * ady < 1e-8:
+            return None
+        return float(math.atan2(ady, adx))
+
+    @staticmethod
     def _departure_direction(g, p2, cell, parent, lookahead_m=0.80):
         """Trace BFS/Dijkstra parent chain to get true corridor departure direction from p2."""
         res = float(g.res)
@@ -1001,6 +1033,38 @@ class FrontierPolicy:
             cdy = lo1 + (chosen[1] + 0.5) * res - p2y
         return np.array([cdx, cdy])
 
+    @staticmethod
+    def _arrival_yaw_from_prev(g, cell, prev, origin, ny, lookback_m=0.50):
+        """Trace geodesic prev chain back from cell to estimate true corridor arrival tangent."""
+        if prev is None:
+            return None
+        target_idx = cell[0] * ny + cell[1]
+        if target_idx == origin or int(prev[target_idx]) == -1:
+            return None
+        res = float(g.res)
+        lo0, lo1 = float(g.lo[0]), float(g.lo[1])
+        tx = lo0 + (cell[0] + 0.5) * res
+        ty = lo1 + (cell[1] + 0.5) * res
+        lim2 = float(lookback_m) * float(lookback_m)
+        cur = int(prev[target_idx])
+        chosen = cur
+        while cur != -1:
+            chosen = cur
+            cx = cur // ny
+            cy = cur - cx * ny
+            dx = tx - (lo0 + (cx + 0.5) * res)
+            dy = ty - (lo1 + (cy + 0.5) * res)
+            if dx * dx + dy * dy >= lim2 or cur == origin:
+                break
+            cur = int(prev[cur])
+        cx = chosen // ny
+        cy = chosen - cx * ny
+        adx = tx - (lo0 + (cx + 0.5) * res)
+        ady = ty - (lo1 + (cy + 0.5) * res)
+        if adx * adx + ady * ady < 1e-8:
+            return None
+        return float(math.atan2(ady, adx))
+
     def _solve_open_loop_atsp(self, g, p, parent, viewpoints, safe, cancel_event=None):
         """Exact Held-Karp open-loop ATSP returning full ordered tour [vp_1, vp_2, ..., vp_K]."""
         self._tour_path_lengths = {}
@@ -1019,13 +1083,14 @@ class FrontierPolicy:
         w_ref = max(0.35, float((g.s.get('yaw_planner') or {}).get('max_rate_rad_s', 0.85)))
 
         c0 = []
+        tangent_yaw_only = not bool((g.s.get('yaw_planner') or {}).get('enabled', False))
         for vp in viewpoints:
             d_vec = vp.get('depart_vec')
             if d_vec is None:
                 d_vec = self._departure_direction(g, p2, vp['cell'], parent, lookahead_m=0.80)
             dn = math.hypot(float(d_vec[0]), float(d_vec[1]))
             t_move = float(vp['distance']) / v_ref
-            if yaw_hint is not None:
+            if yaw_hint is not None and not tangent_yaw_only:
                 t_move = max(t_move, abs(_wrap(float(vp['best_yaw']) - float(yaw_hint))) / w_ref)
             turn_pen = 0.0
             if hdg_hint is not None and dn > 0.10:
@@ -1034,6 +1099,11 @@ class FrontierPolicy:
                 t_move = max(t_move, depart_turn / w_ref)
                 # Physically realistic deceleration + turn + B-spline restart cost for >105 deg reversals.
                 turn_pen = 1.6 * (1.0 - cos_h) + (2.5 if cos_h < -0.25 else 0.0)
+            if tangent_yaw_only and not vp.get('tangent_observable', True):
+                # In tangent-locked yaw mode, side-blind viewpoints cannot be observed during cruise;
+                # penalize by physical turn-in-place time and revisit count to prevent ping-ponging.
+                align_err = float(vp.get('tangent_align_err', 0.0))
+                turn_pen += (align_err / w_ref) * (1.0 + float(vp.get('revisit', 0.0)))
             hint_bias = 0.0
             if goal_hint is not None:
                 vpx, vpy = float(vp['point'][0]), float(vp['point'][1])
@@ -1172,7 +1242,9 @@ class FrontierPolicy:
             per_layer = min(3, max(1, int(cfg.get('max_viewpoints_per_frontier', 3))))
             gain_ratio = float(np.clip(cfg.get('min_gain_ratio', 0.8), 0.0, 1.0))
             layers = []
-            for representative in tour[:count]:
+            tangent_yaw_only = not bool((g.s.get('yaw_planner') or {}).get('enabled', False))
+            half_fov = 0.5 * math.radians(float(g.s.get('camera_hfov_deg', 87.0)))
+            for layer_idx, representative in enumerate(tour[:count]):
                 if budget.is_set():
                     raise PlanCancelled()
                 index = representative.get('cluster_index')
@@ -1185,6 +1257,7 @@ class FrontierPolicy:
                     candidates = [candidates]
                 layer = [representative]
                 threshold = gain_ratio * float(representative['gain'])
+                ref_origin = np.asarray(p, dtype=float)[:2] if layer_idx == 0 else np.asarray(tour[layer_idx - 1]['point'], dtype=float)[:2]
                 for candidate in candidates or []:
                     if candidate['gain'] + 1e-9 < threshold:
                         continue
@@ -1192,6 +1265,15 @@ class FrontierPolicy:
                         continue
                     if not g.line(candidate['point'], representative['point'], safe):
                         continue
+                    if tangent_yaw_only and representative.get('tangent_observable', False):
+                        arr_vec = np.asarray(candidate['point'], dtype=float)[:2] - ref_origin
+                        if float(np.linalg.norm(arr_vec)) > 1e-6:
+                            arr_yaw = math.atan2(float(arr_vec[1]), float(arr_vec[0]))
+                            a_err = abs(_wrap(float(candidate['best_yaw']) - arr_yaw))
+                            if a_err > half_fov + 1e-6:
+                                continue
+                            candidate['tangent_observable'] = True
+                            candidate['tangent_align_err'] = float(a_err)
                     candidate['cluster_index'] = index
                     layer.append(candidate)
                     if len(layer) >= per_layer:
@@ -1316,24 +1398,87 @@ class FrontierPolicy:
         raw_pool = frontier_vps if frontier_vps else floor_vps
 
         pool = []
+        tangent_yaw_only = not bool((g.s.get('yaw_planner') or {}).get('enabled', False))
+        half_fov = 0.5 * math.radians(float(g.s.get('camera_hfov_deg', 87.0)))
         if raw_pool:
+            # In tangent-locked yaw mode, evaluate each cluster's candidate pool against its true
+            # geodesic arrival tangent so the forward camera actually observes the frontier on arrival.
+            goal_cells = [vp['cell'] for vp in raw_pool]
+            cluster_alt_pools = {}
+            if tangent_yaw_only:
+                seen_goal_set = set(goal_cells)
+                for vp in raw_pool:
+                    c_idx = vp.get('cluster_index')
+                    if c_idx is None or c_idx >= len(clusters):
+                        continue
+                    pkey = (id(clusters[c_idx]), g.version, getattr(g, 'cover_version', 0))
+                    alts = self._candidate_pools.get(pkey)
+                    if alts and len(alts) > 1:
+                        cluster_alt_pools[c_idx] = alts
+                        for alt in alts:
+                            ac = alt['cell']
+                            if ac not in seen_goal_set:
+                                seen_goal_set.add(ac)
+                                goal_cells.append(ac)
+
             geo_dists, prev, origin, ny = self._shortest_safe_paths(
-                g, start_cell, [vp['cell'] for vp in raw_pool], safe,
+                g, start_cell, goal_cells, safe,
                 return_prev=True, cancel_event=cancel_event,
             )
             for vp in raw_pool:
-                gd = geo_dists.get(vp['cell'])
+                chosen_vp = vp
+                if tangent_yaw_only:
+                    c_idx = vp.get('cluster_index')
+                    alts = cluster_alt_pools.get(c_idx)
+                    if alts:
+                        best_aligned = None
+                        for alt in alts:
+                            if alt['cell'] not in geo_dists:
+                                continue
+                            ay = self._arrival_yaw_from_prev(g, alt['cell'], prev, origin, ny, lookback_m=0.50)
+                            if ay is None:
+                                continue
+                            a_err = abs(_wrap(float(alt['best_yaw']) - ay))
+                            if a_err <= half_fov + 1e-6:
+                                best_aligned = {k: v for k, v in alt.items() if k != '_rank'}
+                                best_aligned['cluster_index'] = c_idx
+                                best_aligned['tangent_observable'] = True
+                                best_aligned['tangent_align_err'] = float(a_err)
+                                break
+                        if best_aligned is not None:
+                            chosen_vp = best_aligned
+
+                gd = geo_dists.get(chosen_vp['cell'])
                 if gd is None:
                     continue
-                vp['distance'] = float(gd)
-                vp['depart_vec'] = self._departure_from_prev(
-                    g, p2, vp['cell'], prev, origin, ny, lookahead_m=0.80,
+                chosen_vp['distance'] = float(gd)
+                chosen_vp['depart_vec'] = self._departure_from_prev(
+                    g, p2, chosen_vp['cell'], prev, origin, ny, lookahead_m=0.80,
                 )
-                pool.append(vp)
+                if tangent_yaw_only and 'tangent_observable' not in chosen_vp:
+                    ay = self._arrival_yaw_from_prev(g, chosen_vp['cell'], prev, origin, ny, lookback_m=0.50)
+                    if ay is None:
+                        chosen_vp['tangent_observable'] = True
+                        chosen_vp['tangent_align_err'] = 0.0
+                    else:
+                        a_err = abs(_wrap(float(chosen_vp['best_yaw']) - ay))
+                        chosen_vp['tangent_observable'] = bool(a_err <= half_fov + 1e-6)
+                        chosen_vp['tangent_align_err'] = float(a_err)
+                pool.append(chosen_vp)
 
         # Deduplicate viewpoints that land within 0.40 m of a higher-gain viewpoint.
         max_nodes = max(3, int(g.s.get('atsp_max_nodes', 6)))
-        pool.sort(key=lambda v: (v['gain'] / (1.0 + 0.45 * v['distance']), v['obs_clr']), reverse=True)
+        if tangent_yaw_only:
+            pool.sort(
+                key=lambda v: (
+                    1 if v.get('tangent_observable', True) else 0,
+                    v['gain'] / (1.0 + 0.45 * v['distance'] + (0.0 if v.get('tangent_observable', True) else float(v.get('revisit', 0.0)))),
+                    v['obs_clr'],
+                ),
+                reverse=True,
+            )
+        else:
+            pool.sort(key=lambda v: (v['gain'] / (1.0 + 0.45 * v['distance']), v['obs_clr']), reverse=True)
         selected_vps = []
         for vp in pool:
             vx, vy = float(vp['point'][0]), float(vp['point'][1])
