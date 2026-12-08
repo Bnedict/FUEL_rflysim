@@ -20,6 +20,11 @@ import numpy as np
 
 from sil_core_loader import FrontierPolicy, PlanCancelled, hull_free
 
+try:
+    import sil_cpp_runtime as _sil_cpp
+except ImportError:
+    _sil_cpp = None
+
 
 @lru_cache(maxsize=8)
 def _grid_cell_coords(nx, ny):
@@ -580,6 +585,22 @@ class RealFlightSilGrid:
             raise PlanCancelled()
         if start == dest:
             return [self.point(dest)]
+        cpp = None if _sil_cpp is None else _sil_cpp.get_backend()
+        if cpp is not None:
+            eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+            esdf_obs_2d = self.esdf_obs()[0]
+            margin_m = float(self.s.get('astar_esdf_margin_m', 0.25))
+            cells_xy = cpp.clearance_astar(
+                safe, esdf_obs_2d, float(self.res), float(self.lo[0]), float(self.lo[1]),
+                start, dest, margin_m, penalty_weight=0.22,
+                engine=eng, job_epoch=job_epoch,
+            )
+            if cells_xy is _sil_cpp.SIL_CANCELLED:
+                raise PlanCancelled()
+            if cells_xy is None:
+                return None
+            pts_xy = self.lo[None, :] + (cells_xy.astype(float) + 0.5) * float(self.res)
+            return [pts_xy[k] for k in range(len(pts_xy))]
         nx, ny = safe.shape
         total = nx * ny
         free = safe.ravel().tolist()
@@ -959,6 +980,53 @@ class RealFlightSilGrid:
 
     def planning_copy(self):
         return RealFlightSilGrid.from_worker_payload(self.to_worker_payload())
+
+    def to_thread_snapshot(self):
+        """Zero-pickle read-only snapshot for in-process GIL-free C++ worker thread."""
+        return {
+            'settings': dict(self.s),
+            'bounds': list(self.bounds),
+            'res': self.res,
+            'height': self.height,
+            'body': self.body,
+            'g': self.g.copy(),
+            'cover': self.cover.copy(),
+            'visits': self.visits.copy(),
+            'safe_mask': self.safe().copy(),
+            'version': self.version,
+            'cover_version': self.cover_version,
+            'pure_exploration': self.pure_exploration,
+            'decisions': int(self.policy.decisions),
+            'attempts': [
+                (p.copy(), frozenset(u), frozenset(f)) for p, u, f in self.policy.attempts
+            ],
+            'goal_hint': None if self.goal_hint is None else np.asarray(self.goal_hint, dtype=float).copy(),
+            'heading_hint': self.heading_hint,
+            'target_approach_history': [dict(e) for e in self._target_approach_history],
+        }
+
+    @classmethod
+    def from_thread_snapshot(cls, snap):
+        grid = cls(
+            snap['settings'],
+            snap['height'],
+            snap['body'],
+            bounds=snap['bounds'],
+            res=snap['res'],
+        )
+        grid.g = snap['g']
+        grid.cover = snap['cover']
+        grid.visits = snap['visits']
+        grid._obs_safe_mask_in_sil = snap['safe_mask']
+        grid.version = int(snap['version'])
+        grid.cover_version = int(snap['cover_version'])
+        grid.pure_exploration = bool(snap['pure_exploration'])
+        grid.policy.decisions = int(snap['decisions'])
+        grid.policy.attempts = list(snap['attempts'])
+        grid.goal_hint = snap['goal_hint']
+        grid.heading_hint = snap['heading_hint']
+        grid._target_approach_history = [dict(e) for e in (snap.get('target_approach_history') or [])]
+        return grid
 
     def to_worker_payload(self):
         """Compact pure-numeric snapshot for ProcessPoolExecutor(spawn) (Fix-2 & Fix-8)."""

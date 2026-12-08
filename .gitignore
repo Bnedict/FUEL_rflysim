@@ -13,6 +13,7 @@ hitl_*_logs/
 *.tmp
 
 # 构建与编译产物
+.sil_cpp_runtime/
 build/
 build_*/
 dist/

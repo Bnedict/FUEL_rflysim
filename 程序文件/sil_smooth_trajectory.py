@@ -7,6 +7,15 @@ import math
 import cv2
 import numpy as np
 
+try:
+    import sil_cpp_runtime as _sil_cpp
+except ImportError:
+    _sil_cpp = None
+
+
+def _cpp_backend():
+    return None if _sil_cpp is None else _sil_cpp.get_backend()
+
 
 def evaluate(control,u):
     """使用 De Casteljau 算法在归一化参数 ``u`` 处求值贝塞尔控制多边形。
@@ -36,6 +45,9 @@ def norm_bound(control, limit=None):
     n = len(control)
     if n == 0:
         return 0.0
+    cpp = _cpp_backend()
+    if cpp is not None:
+        return cpp.bezier_norm_bound(control, limit=limit)
     c0 = np.asarray(control, dtype=float)
     raw_max = float(np.sqrt(np.max(np.sum(c0 * c0, axis=1))))
     if n <= 2 or (limit is not None and raw_max <= float(limit) + 1e-9):
@@ -77,6 +89,9 @@ def hull_free(control, grid, safe):
     Returns:
         bool: 若整个凸包不与任何不安全栅格相交（闭集）则返回 ``True``。
     """
+    cpp = _cpp_backend()
+    if cpp is not None:
+        return cpp.hull_free(control, safe, float(grid.res), float(grid.lo[0]), float(grid.lo[1]))
     pts = np.asarray(control[:, :2], dtype=float)
     xs = pts[:, 0]
     ys = pts[:, 1]
@@ -328,6 +343,29 @@ def _solve_bspline_prefix(sub_points,v0,a0,is_handover,grid,safe,max_vel,max_acc
         if sdf_bundle[0] is None:
             sdf_bundle[0]=_grid_sdf_field(grid,safe)
         return sdf_bundle[0]
+
+    cpp = _cpp_backend()
+    if cpp is not None:
+        eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+        rc, dt_c, q_c = cpp.solve_bspline_prefix(
+            sub_points, v0, a0, is_handover, safe,
+            float(grid.res), float(grid.lo[0]), float(grid.lo[1]),
+            max_vel, max_acc, max_jerk, min_duration=min_duration,
+            sdf_bundle=None, engine=eng, job_epoch=job_epoch,
+        )
+        if rc == _sil_cpp.SIL_NEED_SDF:
+            rc, dt_c, q_c = cpp.solve_bspline_prefix(
+                sub_points, v0, a0, is_handover, safe,
+                float(grid.res), float(grid.lo[0]), float(grid.lo[1]),
+                max_vel, max_acc, max_jerk, min_duration=min_duration,
+                sdf_bundle=_get_sdf(), engine=eng, job_epoch=job_epoch,
+            )
+        if rc == _sil_cpp.SIL_CANCELLED:
+            from sil_core_loader import PlanCancelled
+            raise PlanCancelled()
+        if rc == _sil_cpp.SIL_OK and q_c is not None:
+            return dt_c, q_c, _bspline_to_bezier_spans(q_c)
+        return None
 
     def solve_for_dt(dt):
         if is_handover:

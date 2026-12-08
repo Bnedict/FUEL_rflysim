@@ -17,7 +17,7 @@ Implements v1.2 contracts:
       Strategy-4 immediate target preemption, and low-speed .207 tier scaling.
 """
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import math
 import multiprocessing
 import os
@@ -25,9 +25,14 @@ import time
 import cv2
 import numpy as np
 
-from sil_core_loader import SmoothTrajectory
+from sil_core_loader import PlanCancelled, SmoothTrajectory
 from sil_grid_adapter import RealFlightSilGrid
 from sil_yaw_trajectory import YawTrajectory, build_yaw_trajectory, yaw_join_errors
+
+try:
+    import sil_cpp_runtime as _sil_cpp
+except ImportError:
+    _sil_cpp = None
 
 
 def wrap(angle):
@@ -159,52 +164,105 @@ def _compute_route_on_grid(grid, start, target, anticipate_visit=False):
     }
 
 
+def _grid_from_payload(payload):
+    if 'grid_snap' in payload:
+        return RealFlightSilGrid.from_thread_snapshot(payload['grid_snap'])
+    return RealFlightSilGrid.from_worker_payload(payload['grid'])
+
+
 def worker_plan_route(payload):
-    """Spawn worker entry for standalone route planning (sync/async/early-preplan)."""
+    """Worker entry for standalone route planning (cpp_thread / spawn / sync)."""
     worker_started = time.perf_counter()
-    grid = RealFlightSilGrid.from_worker_payload(payload['grid'])
-    near_pts = payload.get('near_obstacles')
-    if near_pts:
-        grid.overlay_near_obstacles(near_pts, float(payload.get('near_inflation_m', 0.20)))
-    if payload.get('goal_hint') is not None:
-        grid.goal_hint = np.asarray(payload['goal_hint'], dtype=float)
-    if payload.get('heading_hint') is not None:
-        grid.heading_hint = float(payload['heading_hint'])
-    target = None if payload.get('target') is None else np.asarray(payload['target'], dtype=float)
-    res = _compute_route_on_grid(
-        grid,
-        np.asarray(payload['start'], dtype=float),
-        target,
-        anticipate_visit=bool(payload.get('anticipate_visit', False)),
-    )
-    res['epoch'] = int(payload['epoch'])
-    res['worker_pid'] = os.getpid()
-    motion = payload.get('motion')
-    if motion and res['route']:
-        fit_started = time.perf_counter()
-        planner = SilHandoverPlanner(grid.s, use_process_pool=False)
-        trajectory, tail = planner.build_start_trajectory(
-            grid, payload['start'], res['route'], motion['height'], motion['max_vel'], motion['max_acc'],
-            start_yaw=motion['yaw_state'][0], yaw_start_state=motion['yaw_state'],
-            target_yaw=res['selected_yaw'], view_targets=res['view_targets'])
-        res['traj_payload'] = serialize_trajectory(trajectory)
-        res['route_tail'] = tail
-        res['position_yaw_build_ms'] = (time.perf_counter() - fit_started)*1000.0
-    res['worker_total_ms'] = (time.perf_counter() - worker_started)*1000.0
-    return res
+    cpp_eng = payload.get('_cpp_engine')
+    job_epoch = int(payload.get('epoch', 0))
+    if cpp_eng is not None and _sil_cpp is not None:
+        _sil_cpp.set_thread_cancel_context(cpp_eng, job_epoch)
+    try:
+        grid = _grid_from_payload(payload)
+        near_pts = payload.get('near_obstacles')
+        if near_pts:
+            grid.overlay_near_obstacles(near_pts, float(payload.get('near_inflation_m', 0.20)))
+        if payload.get('goal_hint') is not None:
+            grid.goal_hint = np.asarray(payload['goal_hint'], dtype=float)
+        if payload.get('heading_hint') is not None:
+            grid.heading_hint = float(payload['heading_hint'])
+        target = None if payload.get('target') is None else np.asarray(payload['target'], dtype=float)
+        res = _compute_route_on_grid(
+            grid,
+            np.asarray(payload['start'], dtype=float),
+            target,
+            anticipate_visit=bool(payload.get('anticipate_visit', False)),
+        )
+        res['epoch'] = job_epoch
+        res['worker_pid'] = os.getpid()
+        motion = payload.get('motion')
+        if motion and res['route']:
+            fit_started = time.perf_counter()
+            planner = SilHandoverPlanner(grid.s, use_process_pool=False)
+            trajectory, tail = planner.build_start_trajectory(
+                grid, payload['start'], res['route'], motion['height'], motion['max_vel'], motion['max_acc'],
+                start_yaw=motion['yaw_state'][0], yaw_start_state=motion['yaw_state'],
+                target_yaw=res['selected_yaw'], view_targets=res['view_targets'])
+            res['traj_payload'] = serialize_trajectory(trajectory)
+            res['route_tail'] = tail
+            res['position_yaw_build_ms'] = (time.perf_counter() - fit_started)*1000.0
+        res['worker_total_ms'] = (time.perf_counter() - worker_started)*1000.0
+        return res
+    except PlanCancelled:
+        elapsed_ms = (time.perf_counter() - worker_started) * 1000.0
+        return {
+            'route': [],
+            'reason': 'CANCELLED',
+            'approach': False,
+            'target_approach': None,
+            'policy_status': {},
+            'selected_yaw': None,
+            'view_targets': [],
+            'started': time.monotonic(),
+            'elapsed_ms': elapsed_ms,
+            'worker_total_ms': elapsed_ms,
+            'epoch': job_epoch,
+            'worker_pid': os.getpid(),
+        }
+    finally:
+        if cpp_eng is not None and _sil_cpp is not None:
+            _sil_cpp.set_thread_cancel_context(None, 0)
 
 
 def worker_build_handover(payload):
-    """Spawn worker entry for C2 continuous-handover trajectory construction.
+    """Worker entry for C2 continuous-handover trajectory construction.
 
     Supports primary window win1 and automatic fallback_win (Strategy 2B decel retry),
     FUEL time_lb yaw sync, soft_safe string-pull, and ESDF clearance push.
     """
     started = time.monotonic()
-    snap = RealFlightSilGrid.from_worker_payload(payload['grid'])
-    near_pts = payload.get('near_obstacles')
-    if near_pts:
-        snap.overlay_near_obstacles(near_pts, float(payload.get('near_inflation_m', 0.20)))
+    cpp_eng = payload.get('_cpp_engine')
+    job_epoch = int(payload.get('epoch', 0))
+    if cpp_eng is not None and _sil_cpp is not None:
+        _sil_cpp.set_thread_cancel_context(cpp_eng, job_epoch)
+    try:
+        snap = _grid_from_payload(payload)
+        near_pts = payload.get('near_obstacles')
+        if near_pts:
+            snap.overlay_near_obstacles(near_pts, float(payload.get('near_inflation_m', 0.20)))
+        return _worker_build_handover_body(payload, snap, started)
+    except PlanCancelled:
+        return {
+            'status': 'CANCELLED',
+            'traj_payload': None,
+            'route_tail': [],
+            'plan_meta': None,
+            'build_ms': (time.monotonic() - started) * 1000.0,
+            'retried_decel': False,
+            'epoch': job_epoch,
+            'worker_pid': os.getpid(),
+        }
+    finally:
+        if cpp_eng is not None and _sil_cpp is not None:
+            _sil_cpp.set_thread_cancel_context(None, 0)
+
+
+def _worker_build_handover_body(payload, snap, started):
 
     p_h = np.asarray(payload['p_h'], dtype=float)
     v_h = np.asarray(payload['v_h'], dtype=float)
@@ -454,9 +512,13 @@ def worker_build_handover(payload):
 class SilHandoverPlanner:
     """Manages spawn worker pool, trajectories, preplanning, and C2 handovers."""
 
-    def __init__(self, sil_cfg, *, use_process_pool=True, on_fallback=None, on_no_window=None):
+    def __init__(self, sil_cfg, *, use_process_pool=True, backend='auto', on_fallback=None, on_no_window=None):
         self.cfg = dict(sil_cfg or {})
         self.use_process_pool = bool(use_process_pool)
+        self.backend_preference = str(backend)
+        self.exec_backend = 'sync'
+        self._cpp_engine = None
+        self._cpp_fallback_reason = None
         self.on_fallback = on_fallback
         self.on_no_window = on_no_window
         self.pool = None
@@ -521,18 +583,41 @@ class SilHandoverPlanner:
     def preplan_enabled(self):
         return self.planning_mode == 'preplan'
 
+    def _bump_epoch(self):
+        self.plan_epoch += 1
+        if self._cpp_engine is not None:
+            self._cpp_engine.set_active_epoch(self.plan_epoch)
+        return self.plan_epoch
+
     def ensure_pool(self):
         if not self.use_process_pool:
+            self.exec_backend = 'sync'
             self.worker_warm = True
             return None
         if self.pool is None:
-            ctx = multiprocessing.get_context('spawn')
-            self.pool = ProcessPoolExecutor(max_workers=1, mp_context=ctx, initializer=sil_worker_init)
+            want_cpp = self.backend_preference in ('auto', 'cpp_thread')
+            cpp = (_sil_cpp.get_backend(allow_compile=True)
+                   if (want_cpp and _sil_cpp is not None) else None)
+            if cpp is not None:
+                self._cpp_engine = cpp.create_engine()
+                self._cpp_engine.set_active_epoch(self.plan_epoch)
+                self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='sil_cpp_worker')
+                self.exec_backend = 'cpp_thread'
+                self._cpp_fallback_reason = None
+            else:
+                self._cpp_fallback_reason = (
+                    'disabled_by_preference' if not want_cpp
+                    else (_sil_cpp.backend_error() if _sil_cpp is not None else 'runtime_missing')
+                )
+                ctx = multiprocessing.get_context('spawn')
+                self.pool = ProcessPoolExecutor(max_workers=1, mp_context=ctx, initializer=sil_worker_init)
+                self.exec_backend = 'python_process'
         return self.pool
 
     def warmup(self, timeout_s=15.0):
-        """Fix-8: Pre-spawn and warm worker on the ground before takeoff."""
+        """Fix-8: Pre-warm GIL-free C++ thread engine or fallback spawn worker before takeoff."""
         if not self.use_process_pool:
+            self.exec_backend = 'sync'
             self.worker_warm = True
             self.worker_pid = os.getpid()
             return True
@@ -546,8 +631,12 @@ class SilHandoverPlanner:
     def shutdown(self):
         self.invalidate('SHUTDOWN')
         if self.pool is not None:
-            self.pool.shutdown(wait=False, cancel_futures=True)
+            wait_pool = (self.exec_backend == 'cpp_thread')
+            self.pool.shutdown(wait=wait_pool, cancel_futures=True)
             self.pool = None
+        if self._cpp_engine is not None:
+            self._cpp_engine.close()
+            self._cpp_engine = None
         self.worker_warm = False
 
     def set_mode(self, *, planning_mode=None, trajectory_type=None, handover=None, no_directed_scan=None):
@@ -583,7 +672,7 @@ class SilHandoverPlanner:
         return payload
 
     def invalidate(self, reason='INVALIDATED'):
-        self.plan_epoch += 1
+        self._bump_epoch()
         if self.pending_handover is not None:
             cand = self.pending_handover
             self.pending_handover = None
@@ -726,8 +815,14 @@ class SilHandoverPlanner:
                           heading_hint=None, motion=None):
         if self.worker_busy():
             return False
+        pool = self.ensure_pool() if self.use_process_pool else None
+        use_cpp_thread = (self.use_process_pool and self.exec_backend == 'cpp_thread')
+        if use_cpp_thread and self._cpp_engine is not None:
+            self._cpp_engine.set_active_epoch(self.plan_epoch)
         payload = {
-            'grid': grid.to_worker_payload(),
+            ('grid_snap' if use_cpp_thread else 'grid'): (
+                grid.to_thread_snapshot() if use_cpp_thread else grid.to_worker_payload()
+            ),
             'start': np.asarray(start_pos, dtype=float)[:2].tolist(),
             'target': None if target is None else np.asarray(target, dtype=float)[:2].tolist(),
             'anticipate_visit': bool(anticipate_visit),
@@ -738,6 +833,8 @@ class SilHandoverPlanner:
             'heading_hint': heading_hint,
             'motion': motion,
         }
+        if use_cpp_thread:
+            payload['_cpp_engine'] = self._cpp_engine
         if not self.use_process_pool:
             res = worker_plan_route(payload)
             if res.get('reason') != 'NO_SAFE_CONNECTED_SPACE':
@@ -746,7 +843,6 @@ class SilHandoverPlanner:
             self.plan_request = {'epoch': self.plan_epoch, 'early': bool(early), 'sync_result': res}
             self.plan_future = None
             return True
-        pool = self.ensure_pool()
         self.plan_future = pool.submit(worker_plan_route, payload)
         self.plan_request = {'epoch': self.plan_epoch, 'early': bool(early)}
         return True
@@ -936,6 +1032,7 @@ class SilHandoverPlanner:
             )
             stale_safe = (not bool(cand.get('snap_target_safe', False))) and live_safe
             if stale_no_cand or stale_moved or stale_safe:
+                self._bump_epoch()
                 fut = cand.get('future')
                 if fut is not None:
                     fut.cancel()
@@ -983,6 +1080,7 @@ class SilHandoverPlanner:
                 # Never self-cancel an in-flight corridor detour on map_version + 1;
                 # Gate 6 certifies it against the LIVE map before commit.
                 return False
+            self._bump_epoch()
             fut = cand.get('future')
             if fut is not None:
                 fut.cancel()
@@ -1063,8 +1161,15 @@ class SilHandoverPlanner:
         self.handover_stats['eligible'] += 1
         self.handover_stats['attempted'] += 1
 
+        pool = self.ensure_pool() if self.use_process_pool else None
+        use_cpp_thread = (self.use_process_pool and self.exec_backend == 'cpp_thread')
+        if use_cpp_thread and self._cpp_engine is not None:
+            self._cpp_engine.set_active_epoch(self.plan_epoch)
+
         job_payload = {
-            'grid': grid.to_worker_payload(),
+            ('grid_snap' if use_cpp_thread else 'grid'): (
+                grid.to_thread_snapshot() if use_cpp_thread else grid.to_worker_payload()
+            ),
             'p_h': p_h.tolist(),
             'v_h': v_h.tolist(),
             'a_h': a_h.tolist(),
@@ -1090,9 +1195,10 @@ class SilHandoverPlanner:
             'near_obstacles': near_obstacles,
             'near_inflation_m': float(near_inflation_m),
         }
+        if use_cpp_thread:
+            job_payload['_cpp_engine'] = self._cpp_engine
 
         if self.use_process_pool:
-            pool = self.ensure_pool()
             fut = pool.submit(worker_build_handover, job_payload)
             sync_res = None
         else:
@@ -1262,8 +1368,15 @@ class SilHandoverPlanner:
         self.handover_attempted_traj_id = traj_id
         self._last_handover_meta = (traj_id, target_hint is not None, target_token, snap_target_safe)
 
+        pool = self.ensure_pool() if self.use_process_pool else None
+        use_cpp_thread = (self.use_process_pool and self.exec_backend == 'cpp_thread')
+        if use_cpp_thread and self._cpp_engine is not None:
+            self._cpp_engine.set_active_epoch(self.plan_epoch)
+
         job_payload = {
-            'grid': grid.to_worker_payload(),
+            ('grid_snap' if use_cpp_thread else 'grid'): (
+                grid.to_thread_snapshot() if use_cpp_thread else grid.to_worker_payload()
+            ),
             'p_h': p_h.tolist(),
             'v_h': v_h.tolist(),
             'a_h': a_h.tolist(),
@@ -1289,9 +1402,10 @@ class SilHandoverPlanner:
             'near_obstacles': near_obstacles,
             'near_inflation_m': float(near_inflation_m),
         }
+        if use_cpp_thread:
+            job_payload['_cpp_engine'] = self._cpp_engine
 
         if self.use_process_pool:
-            pool = self.ensure_pool()
             fut = pool.submit(worker_build_handover, job_payload)
             sync_res = None
         else:

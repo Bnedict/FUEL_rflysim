@@ -223,6 +223,13 @@ def bundle(path):
             if p.suffix in ['.py', '.sh', '.json', '.html', '.css', '.js']:
                 tar.add(p, arcname='程序文件/' + name)
 
+        # 3b. Bundle Stage-1 C++17 planner kernel sources (zero external header dependencies).
+        cpp_dir = ROOT / '程序文件/cpp'
+        if cpp_dir.is_dir():
+            for p in sorted(cpp_dir.iterdir()):
+                if p.is_file() and p.suffix in ('.h', '.hpp', '.cpp'):
+                    tar.add(p, arcname='程序文件/cpp/' + p.name)
+
         # 4. Reuse verified ET10 recognition models from 3.实飞测试/程序文件/models.
         models = EXP2_RF / '程序文件/models'
         if models.is_dir():

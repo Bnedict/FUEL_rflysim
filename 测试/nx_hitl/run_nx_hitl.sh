@@ -91,6 +91,9 @@ echo "[NX-HITL] ROS_DOMAIN_ID=$ROS_DOMAIN_ID  Bounds=$HITL_BOUNDS  v=$HITL_MAX_V
 echo "[NX-HITL] Web UI: http://$(hostname -I | awk '{print $1}'):${HITL_WEB_PORT}/"
 echo "[NX-HITL] Logs: $LOG_DIR/latest_hitl.log  $HITL_SUMMARY_PATH"
 
+# 0. Pre-build Stage-1 C++ planner kernel cache (non-fatal: falls back to Python spawn pool)
+python3 "$PKG_DIR/程序文件/sil_cpp_runtime.py" --build || true
+
 # 1. Start map-only C++ ego_planner_node (never touches running mavros_node)
 setsid ros2 launch "$PKG_DIR/测试/phase2_ego_sil_launch.py" >"$LOG_DIR/ego_map_only.log" 2>&1 &
 EGO_PID=$!

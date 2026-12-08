@@ -20,6 +20,15 @@ import cv2
 import numpy as np
 from sil_view_refinement import layered_selection
 
+try:
+    import sil_cpp_runtime as _sil_cpp
+except ImportError:
+    _sil_cpp = None
+
+
+def _cpp_backend():
+    return None if _sil_cpp is None else _sil_cpp.get_backend()
+
 
 @lru_cache(maxsize=64)
 def _los_u_steps(n_steps):
@@ -98,6 +107,7 @@ class FrontierPolicy:
         self._dead_unknown_cache = (0, set())
         self._tour_path_lengths = {}
         self._candidate_pools = {}
+        self._attempt_csr_cache = {}
 
     @staticmethod
     def _get_esdf_obs(g):
@@ -182,6 +192,17 @@ class FrontierPolicy:
         M = len(target_pts)
         if C == 0 or M == 0:
             return np.zeros((C, M), dtype=bool)
+        cpp = _cpp_backend()
+        if cpp is not None:
+            eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+            res_vis = cpp.batch_los_visible(
+                g.g, float(g.res), float(g.lo[0]), float(g.lo[1]),
+                vp_pts, target_pts, view_range_m,
+                engine=eng, job_epoch=job_epoch,
+            )
+            if res_vis is _sil_cpp.SIL_CANCELLED:
+                raise PlanCancelled()
+            return res_vis
         delta = target_pts[None, :, :] - vp_pts[:, None, :]
         dists = np.hypot(delta[:, :, 0], delta[:, :, 1])
         in_range = (dists <= float(view_range_m) + 1e-6) & (dists >= 0.12)
@@ -377,6 +398,35 @@ class FrontierPolicy:
         cnt, yaw = _best_fov_window(angles, math.radians(float(hfov_deg)))
         return float(yaw), float(cnt)
 
+    def _get_attempt_csr(self, is_floor):
+        key = (len(self.attempts), bool(is_floor))
+        cached = self._attempt_csr_cache.get(key)
+        if cached is not None:
+            return cached
+        if not self.attempts:
+            val = (None, None, None, None)
+            self._attempt_csr_cache[key] = val
+            return val
+        xy = np.ascontiguousarray([a[0] for a in self.attempts], dtype=np.float64).reshape(-1, 2)
+        offsets = [0]
+        flat = []
+        idx_set = 2 if is_floor else 1
+        for a in self.attempts:
+            s = a[idx_set]
+            if s:
+                flat.extend(s)
+            offsets.append(len(flat))
+        seen_ids = np.ascontiguousarray(flat, dtype=np.int64) if flat else np.empty(0, dtype=np.int64)
+        off_arr = np.ascontiguousarray(offsets, dtype=np.int32)
+        dead_ids = None
+        if not is_floor:
+            dead = self._global_dead_unknowns()
+            if dead:
+                dead_ids = np.ascontiguousarray(list(dead), dtype=np.int64)
+        val = (xy, seen_ids, off_arr, dead_ids)
+        self._attempt_csr_cache[key] = val
+        return val
+
     def visit(self, g, p, yaw=None):
         """Record observed frontier/ground cells near p (filtered by camera HFOV when yaw is given)."""
         cell = g.cell(p)
@@ -384,6 +434,7 @@ class FrontierPolicy:
         self.attempts.append((np.asarray(p, dtype=float)[:2].copy(), unknown, ground))
         self.attempts = self.attempts[-300:]
         self._dead_unknown_cache = (-1, set())
+        self._attempt_csr_cache.clear()
 
     def _sample_cluster_viewpoint(self, g, cluster, parent, safe, esdf_obs, p2, attempt_pts=None, cancel_event=None, max_candidates=1):
         """FUEL cylindrical stand-off sampling around a single cluster with hard ESDF filtering."""
@@ -437,6 +488,61 @@ class FrontierPolicy:
             t_pts = all_pts
         t_ids = (t_cells[:, 0].astype(np.int64) * ny + t_cells[:, 1].astype(np.int64))
         scale_factor = float(len(all_pts)) / max(1, len(t_pts))
+
+        cpp = _cpp_backend()
+        if cpp is not None:
+            if hasattr(parent, 'mask'):
+                reach_mask = parent.mask
+            else:
+                reach_mask = np.zeros((nx, ny), dtype=np.uint8)
+                for cx_p, cy_p in parent:
+                    if 0 <= cx_p < nx and 0 <= cy_p < ny:
+                        reach_mask[cx_p, cy_p] = 1
+            att_xy, att_ids, att_off, dead_ids = self._get_attempt_csr(is_floor)
+            vp_params = _sil_cpp.SilViewpointParams(
+                view_range_m=view_r,
+                hfov_rad=hfov_rad,
+                d_min=d_min,
+                d_max=d_max,
+                d_pref=d_pref,
+                d_vp_safe=d_vp_safe,
+                d_bnd_safe=d_bnd_safe,
+                min_travel=min_travel,
+                min_view_gain=float(g.s.get('minimum_view_gain', 0.0)),
+                is_floor=1 if is_floor else 0,
+            )
+            eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+            raw_cands = cpp.sample_cluster_viewpoints(
+                safe, esdf_obs, g.g, reach_mask, g.visits,
+                res, lo0, lo1, (b0, b1, b2, b3), p2, centroid,
+                t_cells, t_pts, len(all_pts),
+                att_xy, att_ids, att_off, dead_ids,
+                vp_params, max_out=64, engine=eng, job_epoch=job_epoch,
+            )
+            if raw_cands is _sil_cpp.SIL_CANCELLED:
+                raise PlanCancelled()
+            if not raw_cands:
+                return None
+            ordered = [
+                {
+                    'cell': (int(vc.cell_x), int(vc.cell_y)),
+                    'point': np.array([float(vc.px), float(vc.py)], dtype=float),
+                    'best_yaw': float(vc.best_yaw),
+                    'gain': float(vc.gain),
+                    'fov_cnt': int(vc.fov_cnt),
+                    'obs_clr': float(vc.obs_clr),
+                    'bound_clr': float(vc.bound_clr),
+                    'standoff_m': float(vc.standoff_m),
+                    'distance': float(vc.dist_eu),
+                    'revisit': float(vc.revisit),
+                    'is_floor': is_floor,
+                }
+                for vc in raw_cands
+            ]
+            self._candidate_pools[pool_key] = ordered
+            if max_candidates <= 1:
+                return dict(ordered[0])
+            return distinct_candidates(ordered)
 
         angles_ring = np.linspace(-math.pi, math.pi, 12, endpoint=False)
         cos_a = np.cos(angles_ring)
@@ -573,8 +679,29 @@ class FrontierPolicy:
         """Fast flat-list single-source multi-target 8-connected Dijkstra on safe mask."""
         nx, ny = safe.shape
         total = nx * ny
-        free = safe.ravel().tolist()
         origin = c_start[0] * ny + c_start[1]
+        cpp = _cpp_backend()
+        if cpp is not None:
+            if not (0 <= origin < total) or not bool(safe[c_start[0], c_start[1]]):
+                return ({}, None, origin, ny) if return_prev else {}
+            goals_list = [tuple(gc) for gc in goal_cells]
+            if not goals_list:
+                return ({}, None, origin, ny) if return_prev else {}
+            eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+            rc, dists_arr, prev_arr = cpp.shortest_safe_paths(
+                safe, float(g.res), float(g.lo[0]) if hasattr(g, 'lo') else 0.0,
+                float(g.lo[1]) if hasattr(g, 'lo') else 0.0,
+                c_start, goals_list, return_prev=return_prev,
+                engine=eng, job_epoch=job_epoch,
+            )
+            if rc == _sil_cpp.SIL_CANCELLED:
+                raise PlanCancelled()
+            out = {}
+            for gc, d_val in zip(goals_list, dists_arr.tolist()):
+                if math.isfinite(d_val):
+                    out[gc] = float(d_val)
+            return (out, prev_arr, origin, ny) if return_prev else out
+        free = safe.ravel().tolist()
         if not (0 <= origin < total) or not free[origin]:
             return ({}, None, origin, ny) if return_prev else {}
         targets = {}
@@ -698,6 +825,18 @@ class FrontierPolicy:
         """Fast flat-list single-target 8-connected A* on safe mask returning distance (m)."""
         if c_start == c_goal:
             return 0.0
+        cpp = _cpp_backend()
+        if cpp is not None:
+            eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+            d_val = cpp.shortest_safe_astar(
+                safe, float(g.res),
+                float(g.lo[0]) if hasattr(g, 'lo') else 0.0,
+                float(g.lo[1]) if hasattr(g, 'lo') else 0.0,
+                c_start, c_goal, engine=eng, job_epoch=job_epoch,
+            )
+            if d_val is _sil_cpp.SIL_CANCELLED:
+                raise PlanCancelled()
+            return d_val
         nx, ny = safe.shape
         total = nx * ny
         free = safe.ravel().tolist()
@@ -805,7 +944,7 @@ class FrontierPolicy:
             chain.append(cur)
             if cur == origin:
                 break
-            cur = prev[cur]
+            cur = int(prev[cur])
         chain.reverse()
         if len(chain) <= 1:
             return np.array([lo0 + (cell[0] + 0.5) * res - p2x, lo1 + (cell[1] + 0.5) * res - p2y])
@@ -902,9 +1041,10 @@ class FrontierPolicy:
                 hint_bias = 0.5 * (math.hypot(vpx - ghx, vpy - ghy) - math.hypot(p2x - ghx, p2y - ghy))
             c0.append(t_move + turn_pen + hint_bias)
 
-        # For large fine grids (e.g. 5cm 144x144), compute ATSP pairwise geodesic estimates on a
-        # 2x downsampled coarse safe mask (4x fewer cells); actual execution paths still use 5cm A*.
-        use_coarse = (safe.shape[0] * safe.shape[1] >= 8000)
+        # With C++ backend active, full-resolution 5cm graph search runs in <1ms,
+        # eliminating the 2x coarse-grid thin-wall bridging approximation.
+        cpp = _cpp_backend()
+        use_coarse = (cpp is None) and (safe.shape[0] * safe.shape[1] >= 8000)
         if use_coarse:
             nx, ny = safe.shape
             px, py = (nx + 1) // 2, (ny + 1) // 2
@@ -962,6 +1102,16 @@ class FrontierPolicy:
                         dist_m[i][j] = dist_m[j][i] = t_ij
                         self._tour_path_lengths[ci, cj] = float(d_path)
                         self._tour_path_lengths[cj, ci] = float(d_path)
+
+        if cpp is not None and K <= 14:
+            eng, job_epoch = _sil_cpp.get_thread_cancel_context()
+            gains = [float(vp['gain']) for vp in viewpoints]
+            order, best_cost = cpp.solve_held_karp_atsp(
+                c0, dist_m, gains, engine=eng, job_epoch=job_epoch,
+            )
+            if order is _sil_cpp.SIL_CANCELLED:
+                raise PlanCancelled()
+            return [viewpoints[i] for i in order], float(best_cost)
 
         full = (1 << K) - 1
         inf = float('inf')
