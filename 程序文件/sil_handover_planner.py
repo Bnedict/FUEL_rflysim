@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 
 from sil_core_loader import PlanCancelled, SmoothTrajectory
+from sil_exploration_policy import IncrementalFISCache
 from sil_grid_adapter import RealFlightSilGrid
 from sil_yaw_trajectory import YawTrajectory, build_yaw_trajectory, yaw_join_errors
 
@@ -138,6 +139,16 @@ def sil_worker_init():
 
 
 def sil_worker_warmup():
+    # Pre-warm OpenCV distanceTransform / connectedComponents and NumPy LAPACK on worker thread
+    # so the first in-flight exploration plan does not suffer cold-start latency spikes.
+    try:
+        dummy = np.ones((16, 16), dtype=np.uint8)
+        dummy[0, :] = 0
+        cv2.distanceTransform(dummy, cv2.DIST_L2, 5)
+        cv2.connectedComponents(dummy, connectivity=8)
+        np.linalg.solve(np.eye(6, dtype=float) * 2.0, np.ones((6, 2), dtype=float))
+    except Exception:
+        pass
     return {'ready': True, 'pid': os.getpid()}
 
 
@@ -166,8 +177,13 @@ def _compute_route_on_grid(grid, start, target, anticipate_visit=False):
 
 def _grid_from_payload(payload):
     if 'grid_snap' in payload:
-        return RealFlightSilGrid.from_thread_snapshot(payload['grid_snap'])
-    return RealFlightSilGrid.from_worker_payload(payload['grid'])
+        grid = RealFlightSilGrid.from_thread_snapshot(payload['grid_snap'])
+    else:
+        grid = RealFlightSilGrid.from_worker_payload(payload['grid'])
+    fis = payload.get('_fis_cache')
+    if fis is not None:
+        grid.policy._fis_cache = fis
+    return grid
 
 
 def worker_plan_route(payload):
@@ -523,6 +539,7 @@ class SilHandoverPlanner:
         self.exec_backend = 'sync'
         self._cpp_engine = None
         self._cpp_fallback_reason = None
+        self._fis_cache = IncrementalFISCache()
         self.on_fallback = on_fallback
         self.on_no_window = on_no_window
         self.pool = None
@@ -587,6 +604,24 @@ class SilHandoverPlanner:
     def preplan_enabled(self):
         return self.planning_mode == 'preplan'
 
+    def _compute_explore_lead_s(self):
+        """Physically derived handover lead time: p95 + 2*control_dt + scheduling margin."""
+        cfg_min = float(self.cfg.get('handover_explore_lead_min_s', 0.35))
+        if self.exec_backend == 'cpp_thread':
+            p95_s = float(np.percentile(list(self.plan_ms_history), 95)) / 1000.0 if self.plan_ms_history else 0.06
+            # 50 Hz control_dt = 0.02 s -> 2*dt + 0.08 s margin = 0.12 s; floor at 0.18 s.
+            lead_floor = min(cfg_min, 0.18)
+            return float(np.clip(p95_s + 0.12, lead_floor, 0.80))
+        p95_s = float(np.percentile(list(self.plan_ms_history), 95)) / 1000.0 if self.plan_ms_history else 0.12
+        return float(np.clip(p95_s + 0.18, cfg_min, 0.80))
+
+    def _compute_continuation_lead_s(self):
+        cfg_lead = float(self.cfg.get('handover_lead_s', 0.35))
+        if self.exec_backend == 'cpp_thread':
+            p95_s = float(np.percentile(list(self.plan_ms_history), 95)) / 1000.0 if self.plan_ms_history else 0.05
+            return float(min(cfg_lead, max(0.18, p95_s + 0.10)))
+        return cfg_lead
+
     def _bump_epoch(self):
         self.plan_epoch += 1
         if self._cpp_engine is not None:
@@ -641,6 +676,7 @@ class SilHandoverPlanner:
         if self._cpp_engine is not None:
             self._cpp_engine.close()
             self._cpp_engine = None
+        self._fis_cache.reset()
         self.worker_warm = False
 
     def set_mode(self, *, planning_mode=None, trajectory_type=None, handover=None, no_directed_scan=None):
@@ -691,6 +727,8 @@ class SilHandoverPlanner:
 
     def clear_motion(self, reason='STOP'):
         self.invalidate(reason)
+        if reason in ('USER_RESET', 'SHUTDOWN', 'MODE_SWITCH'):
+            self._fis_cache.reset()
         self.trajectory = None
         self.trajectory_id = None
         self.trajectory_time_offset = 0.0
@@ -839,6 +877,7 @@ class SilHandoverPlanner:
         }
         if use_cpp_thread:
             payload['_cpp_engine'] = self._cpp_engine
+            payload['_fis_cache'] = self._fis_cache
         if not self.use_process_pool:
             res = worker_plan_route(payload)
             if res.get('reason') != 'NO_SAFE_CONNECTED_SPACE':
@@ -1124,9 +1163,7 @@ class SilHandoverPlanner:
         if float(np.linalg.norm(p_ref[:2] - np.asarray(live_pos, dtype=float)[:2])) >= tier['handover_max_track_err_m']:
             return False
 
-        p95_s = float(np.percentile(list(self.plan_ms_history), 95)) / 1000.0 if self.plan_ms_history else 0.12
-        lead_min = float(self.cfg.get('handover_explore_lead_min_s', 0.35))
-        lead_s = float(np.clip(p95_s + 0.18, lead_min, 0.80))
+        lead_s = self._compute_explore_lead_s()
         # Handover must occur inside the certified safe near-term prefix.
         max_t_rel = elapsed + max(lead_s + 0.25, float(near_window_s) - 0.15)
         win, _skip = self.select_handover_time(
@@ -1201,6 +1238,7 @@ class SilHandoverPlanner:
         }
         if use_cpp_thread:
             job_payload['_cpp_engine'] = self._cpp_engine
+            job_payload['_fis_cache'] = self._fis_cache
 
         if self.use_process_pool:
             fut = pool.submit(worker_build_handover, job_payload)
@@ -1293,14 +1331,12 @@ class SilHandoverPlanner:
         if self.route and not target_preempt:
             source = 'route_continuation'
             plan_explore = False
-            lead_s = float(self.cfg.get('handover_lead_s', 0.35))
+            lead_s = self._compute_continuation_lead_s()
             route_pts = [list(pt) for pt in self.route]
         else:
             source = 'target_preempt' if (target_preempt and self.route) else 'explore_preplan'
             plan_explore = True
-            p95_s = float(np.percentile(list(self.plan_ms_history), 95)) / 1000.0 if self.plan_ms_history else 0.12
-            lead_min = float(self.cfg.get('handover_explore_lead_min_s', 0.35))
-            lead_s = float(np.clip(p95_s + 0.18, lead_min, 0.80))
+            lead_s = self._compute_explore_lead_s()
             route_pts = []
 
         if is_speed_retry and (float(traj.duration) - elapsed) < (lead_s + 0.45):
@@ -1408,6 +1444,7 @@ class SilHandoverPlanner:
         }
         if use_cpp_thread:
             job_payload['_cpp_engine'] = self._cpp_engine
+            job_payload['_fis_cache'] = self._fis_cache
 
         if self.use_process_pool:
             fut = pool.submit(worker_build_handover, job_payload)

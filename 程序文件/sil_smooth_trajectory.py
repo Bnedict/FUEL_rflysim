@@ -774,6 +774,44 @@ class SmoothTrajectory:
         d1=deg*np.diff(c,axis=0)/T;d2=(deg-1)*np.diff(d1,axis=0)/T
         return evaluate(c,u),evaluate(d1,u),evaluate(d2,u)
 
+    def sample_positions(self, times):
+        """Vectorized batch position evaluation for an array of timestamps ``times``."""
+        ts = np.asarray(times, dtype=float)
+        if ts.size == 0:
+            return np.empty((0, 3), dtype=float)
+        n_pieces = len(self.pieces)
+        if n_pieces == 0:
+            return np.zeros((ts.size, 3), dtype=float)
+        ends = np.array([s + T for s, T, _ in self.pieces], dtype=float)
+        starts = np.array([s for s, _, _ in self.pieces], dtype=float)
+        durs = np.array([T for _, T, _ in self.pieces], dtype=float)
+        idx = np.searchsorted(ends, ts, side='left')
+        idx = np.clip(idx, 0, n_pieces - 1)
+        u = np.clip((ts - starts[idx]) / np.maximum(durs[idx], 1e-12), 0.0, 1.0)
+        deg = len(self.pieces[0][2]) - 1
+        ctrls = np.array([c for _, _, c in self.pieces], dtype=float)[idx]  # (K, deg+1, 3)
+        om = 1.0 - u
+        if deg == 3:
+            b0 = (om * om * om)[:, None]
+            b1 = (3.0 * om * om * u)[:, None]
+            b2 = (3.0 * om * u * u)[:, None]
+            b3 = (u * u * u)[:, None]
+            return b0 * ctrls[:, 0] + b1 * ctrls[:, 1] + b2 * ctrls[:, 2] + b3 * ctrls[:, 3]
+        if deg == 5:
+            om2 = om * om
+            u2 = u * u
+            b0 = (om2 * om2 * om)[:, None]
+            b1 = (5.0 * om2 * om2 * u)[:, None]
+            b2 = (10.0 * om2 * om * u2)[:, None]
+            b3 = (10.0 * om2 * u2 * u)[:, None]
+            b4 = (5.0 * om * u2 * u2)[:, None]
+            b5 = (u2 * u2 * u)[:, None]
+            return (
+                b0 * ctrls[:, 0] + b1 * ctrls[:, 1] + b2 * ctrls[:, 2]
+                + b3 * ctrls[:, 3] + b4 * ctrls[:, 4] + b5 * ctrls[:, 5]
+            )
+        return np.array([self.sample(float(t))[0] for t in ts], dtype=float)
+
     def remaining_safe(self,t,safe=None):
         """检查从当前时刻 ``t`` 起尚未飞过的剩余轨迹段是否依然满足凸包安全认证。
 

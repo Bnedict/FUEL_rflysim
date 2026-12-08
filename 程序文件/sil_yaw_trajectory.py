@@ -66,11 +66,16 @@ class YawTrajectory:
 
 def reached_view_targets(position, targets, tolerance=0.12):
     """Keep route anchors only when the fitted position spline actually reaches them."""
+    if not targets:
+        return []
     times = np.linspace(0.0, position.duration, 65)
-    points = np.array([position.sample(t)[0][:2] for t in times])
+    if hasattr(position, 'sample_positions'):
+        points = position.sample_positions(times)[:, :2]
+    else:
+        points = np.array([position.sample(t)[0][:2] for t in times])
     result = []
     previous = 0
-    for target in targets or []:
+    for target in targets:
         point = np.asarray(target['point'], dtype=float)[:2]
         distances = np.linalg.norm(points[previous:] - point, axis=1)
         i = previous + int(np.argmin(distances))
@@ -103,18 +108,27 @@ def build_yaw_trajectory(position, start_state, targets, cfg):
     reference = []
     previous = float(state[0])
     lookahead = max(0.05, float(cfg.get('lookahead_s', 0.45)))
-    for t in sample_times:
-        p, v, _ = position.sample(t)
-        ahead = position.sample(min(duration, t + lookahead))[0]
-        direction = ahead[:2] - p[:2]
-        desired = math.atan2(direction[1], direction[0]) if np.linalg.norm(direction) > 0.015 else previous
-        for anchor in anchors:
-            distance_t = abs(float(t) - anchor['time_s'])
-            window = min(1.2, max(0.3, duration * 0.25))
-            weight = max(0.0, 1.0 - distance_t/window)
-            desired += weight * wrap(float(anchor['yaw']) - desired)
-        previous += wrap(desired - previous)
-        reference.append(previous)
+    if len(sample_times) > 0:
+        if hasattr(position, 'sample_positions'):
+            p_arr = position.sample_positions(sample_times)[:, :2]
+            a_arr = position.sample_positions(np.minimum(duration, sample_times + lookahead))[:, :2]
+            dirs = a_arr - p_arr
+        else:
+            dirs = np.array([
+                position.sample(min(duration, float(t) + lookahead))[0][:2] - position.sample(float(t))[0][:2]
+                for t in sample_times
+            ])
+        norms = np.hypot(dirs[:, 0], dirs[:, 1])
+        window = min(1.2, max(0.3, duration * 0.25))
+        for idx_t, t in enumerate(sample_times.tolist()):
+            desired = math.atan2(float(dirs[idx_t, 1]), float(dirs[idx_t, 0])) if norms[idx_t] > 0.015 else previous
+            for anchor in anchors:
+                distance_t = abs(t - anchor['time_s'])
+                weight = max(0.0, 1.0 - distance_t / window)
+                if weight > 0.0:
+                    desired += weight * wrap(float(anchor['yaw']) - desired)
+            previous += wrap(desired - previous)
+            reference.append(previous)
     end_velocity = position.sample(duration)[1][:2]
     end_desired = reference[-1] if reference else float(state[0])
     terminal = [a for a in anchors if np.linalg.norm(np.asarray(a['point'])[:2] - position.end[:2]) <= 0.12]

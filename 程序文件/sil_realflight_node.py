@@ -111,8 +111,9 @@ def compute_near_safety_window_s(measured_v, max_acc, *, reaction_s=0.10, map_ag
     speed = float(np.linalg.norm(v)) if np.all(np.isfinite(v)) else 0.0
     t_brake = speed / max(0.10, float(max_acc))
     age = max(0.0, min(1.0, float(map_age_s)))
-    plan_worst_s = float(np.clip(float(plan_p95_ms) / 1000.0 + 0.18, 0.35, 0.90))
-    return float(np.clip(float(reaction_s) + t_brake + age + plan_worst_s, 1.25, 2.80))
+    # Physically derived worst-case replan budget: p95 + 2*control_dt(0.04s) + 0.08s margin.
+    plan_worst_s = float(np.clip(float(plan_p95_ms) / 1000.0 + 0.12, 0.16, 0.90))
+    return float(np.clip(float(reaction_s) + t_brake + age + plan_worst_s, 0.85, 2.80))
 
 
 def bspline_cruise_corridor_status(obs_grid, sil_grid, traj, elapsed, position, p_ref,

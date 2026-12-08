@@ -310,6 +310,78 @@ class TestSilCppParity(unittest.TestCase):
         self.assertEqual(g2._esdf_obs_ver, g2.version)
         self.assertIsNotNone(g2._esdf_obs_cache)
 
+    def test_stage2a_vectorized_sample_positions_and_physical_timing(self):
+        from sil_realflight_node import compute_near_safety_window_s
+
+        g, sil_cfg = _make_grid(size_m=4.0, res=0.05, seed=29)
+        route, _ = g.plan([0.0, 0.0])
+        pts = np.array([[0.0, 0.0, 0.4]] + [[p[0], p[1], 0.4] for p in route], dtype=float)
+        for traj_type in ('bspline', 'bezier'):
+            traj = SmoothTrajectory(pts, g, 0.50, 0.55, 1.4, trajectory_type=traj_type)
+            ts = np.linspace(0.0, traj.duration, 41)
+            vec = traj.sample_positions(ts)
+            ref = np.array([traj.sample(float(t))[0] for t in ts])
+            np.testing.assert_allclose(vec, ref, atol=1e-12)
+
+        # Physical near-window shrinks when plan_p95_ms is fast (30 ms) vs slow (250 ms)
+        w_fast = compute_near_safety_window_s([0.30, 0.0], 0.55, reaction_s=0.10, map_age_s=0.15, plan_p95_ms=30.0)
+        w_slow = compute_near_safety_window_s([0.30, 0.0], 0.55, reaction_s=0.10, map_age_s=0.15, plan_p95_ms=250.0)
+        self.assertLess(w_fast, 1.15)
+        self.assertGreater(w_slow, w_fast + 0.15)
+
+        # Physical explore lead_s in cpp_thread mode drops below slow-Python 0.50s floor
+        sil_cfg['handover_explore_lead_min_s'] = 0.50
+        planner = SilHandoverPlanner(sil_cfg, use_process_pool=True, backend='auto')
+        try:
+            self.assertTrue(planner.warmup(timeout_s=10.0))
+            self.assertEqual(planner.exec_backend, 'cpp_thread')
+            for _ in range(5):
+                planner.plan_ms_history.append(35.0)
+            lead_cpp = planner._compute_explore_lead_s()
+            self.assertLess(lead_cpp, 0.25)
+            self.assertGreaterEqual(lead_cpp, 0.18)
+        finally:
+            planner.shutdown()
+
+    def test_stage2b_incremental_fis_exactness_and_reuse(self):
+        # 12m x 12m map with multiple distant frontier clusters; update only one small corner
+        g, _ = _make_grid(size_m=12.0, res=0.05, seed=13)
+        g.g[:, :] = 0
+        nx, ny = g.g.shape
+        # Four separate unknown pockets near the 4 corners
+        g.g[:35, :35] = -1
+        g.g[nx - 35:, :35] = -1
+        g.g[:35, ny - 35:] = -1
+        g.g[nx - 35:, ny - 35:] = -1
+        g.version += 1
+        g._safe_cache = None
+        g._esdf_obs_cache = None
+
+        parent1, _ = g.routes([0.0, 0.0])
+        c1 = g.policy.choose(g, [0.0, 0.0], parent1)
+        self.assertIsNotNone(c1)
+        self.assertEqual(g.policy.status['fis_stats']['mode'], 'full_cold')
+
+        # Reveal a small local patch inside only the bottom-left pocket
+        g.g[20:35, 20:35] = 0
+        g.version += 1
+        g._safe_cache = None
+        g._esdf_obs_cache = None
+
+        parent2, _ = g.routes([0.3, 0.2])
+        c2_inc = g.policy.choose(g, [0.3, 0.2], parent2)
+        fis_st = g.policy.status['fis_stats']
+        self.assertIn(fis_st['mode'], ('incremental_roi', 'full_with_vp_reuse'))
+        self.assertGreater(fis_st['reused_clusters'], 0)
+        self.assertGreater(fis_st['reused_vps'], 0)
+
+        # Compare against a completely cold FrontierPolicy on the exact same updated grid
+        g_cold = g.planning_copy()
+        parent_cold, _ = g_cold.routes([0.3, 0.2])
+        c2_cold = g_cold.policy.choose(g_cold, [0.3, 0.2], parent_cold)
+        self.assertEqual(c2_inc, c2_cold)
+        self.assertAlmostEqual(g.policy.selected_yaw, g_cold.policy.selected_yaw, places=6)
+
 
 if __name__ == '__main__':
     unittest.main()

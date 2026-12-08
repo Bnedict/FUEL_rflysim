@@ -91,6 +91,175 @@ def _pca_split_cells(cells, points, max_size_m, min_cells):
     )
 
 
+class IncrementalFISCache:
+    """Changed-bbox incremental Frontier Information Structure (FUEL-style).
+
+    Owned exclusively by the single planning thread (or sync FrontierPolicy).
+    Retains frontier clusters and their stand-off viewpoint pools across planning
+    cycles, invalidating only clusters whose physical sensor/LOS support intersects
+    the occupancy/safe diff bounding box or new observation attempts.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.grid_meta = None       # (nx, ny, res, lo0, lo1, max_size_m, min_cells)
+        self.prev_g = None          # int8 (nx, ny)
+        self.prev_safe = None       # bool (nx, ny)
+        self.clusters = []          # list of cluster dicts with cell_bbox & vp_cache
+        self.last_stats = {'mode': 'cold', 'reused_clusters': 0, 'recomputed_clusters': 0, 'reused_vps': 0}
+
+    @staticmethod
+    def _cluster_cell_bbox(cells):
+        xs = cells[:, 0]
+        ys = cells[:, 1]
+        return (int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max()))
+
+    @staticmethod
+    def _bbox_intersects(a, b):
+        return not (a[1] < b[0] or b[1] < a[0] or a[3] < b[2] or b[3] < a[2])
+
+    def update_clusters(self, g, safe, min_cells, max_size_m):
+        """Return (clusters, vp_dirty_cell_bbox_or_None) using changed-bbox incremental update."""
+        nx, ny = g.g.shape
+        res = float(g.res)
+        lo0, lo1 = float(g.lo[0]), float(g.lo[1])
+        meta = (nx, ny, res, lo0, lo1, float(max_size_m), int(min_cells))
+
+        def _extract_roi(x0, x1, y0, y1):
+            sub_g = g.g[x0:x1, y0:y1]
+            free = (sub_g == 0).astype('uint8')
+            unknown = (sub_g == -1).astype('uint8')
+            frontier = free & cv2.dilate(unknown, np.ones((3, 3), dtype='uint8'))
+            if not np.any(frontier):
+                return [], False
+            # Check if any frontier touches an interior ROI border (not the outer grid boundary).
+            touches_border = (
+                (x0 > 0 and bool(np.any(frontier[0, :])))
+                or (x1 < nx and bool(np.any(frontier[-1, :])))
+                or (y0 > 0 and bool(np.any(frontier[:, 0])))
+                or (y1 < ny and bool(np.any(frontier[:, -1])))
+            )
+            count, labels = cv2.connectedComponents(frontier, connectivity=8)
+            out = []
+            if count > 1:
+                fx, fy = np.nonzero(labels > 0)
+                if len(fx):
+                    lids = labels[fx, fy]
+                    order = np.argsort(lids, kind='mergesort')
+                    fx, fy, lids = fx[order], fy[order], lids[order]
+                    splits = np.flatnonzero(np.diff(lids)) + 1
+                    starts = np.r_[0, splits]
+                    ends = np.r_[splits, len(lids)]
+                    for s_i, e_i in zip(starts.tolist(), ends.tolist()):
+                        if e_i - s_i < min_cells:
+                            continue
+                        cells = np.column_stack((fx[s_i:e_i] + x0, fy[s_i:e_i] + y0)).astype(np.int32)
+                        pts = g.lo[None, :] + (cells.astype(float) + 0.5) * res
+                        for sub_c, sub_p in _pca_split_cells(cells, pts, max_size_m, min_cells):
+                            out.append({
+                                'cells': sub_c,
+                                'points': sub_p,
+                                'centroid': sub_p.mean(axis=0),
+                                'cell_bbox': self._cluster_cell_bbox(sub_c),
+                                'is_floor': False,
+                                'vp_cache': None,
+                            })
+            return out, touches_border
+
+        # Cold start or geometry change -> full extraction
+        if self.grid_meta != meta or self.prev_g is None or self.prev_safe is None:
+            fresh, _ = _extract_roi(0, nx, 0, ny)
+            self.grid_meta = meta
+            self.prev_g = g.g.copy()
+            self.prev_safe = safe.copy()
+            self.clusters = fresh
+            self.last_stats = {
+                'mode': 'full_cold',
+                'reused_clusters': 0,
+                'recomputed_clusters': len(fresh),
+                'reused_vps': 0,
+            }
+            return self.clusters, (0, nx - 1, 0, ny - 1)
+
+        diff_g = (g.g != self.prev_g)
+        diff_s = (safe != self.prev_safe)
+        diff_any = diff_g | diff_s
+        if not np.any(diff_any):
+            self.last_stats = {
+                'mode': 'exact_hit',
+                'reused_clusters': len(self.clusters),
+                'recomputed_clusters': 0,
+                'reused_vps': 0,
+            }
+            return self.clusters, None
+
+        dx, dy = np.nonzero(diff_any)
+        d_bbox = (int(dx.min()), int(dx.max()), int(dy.min()), int(dy.max()))
+
+        # Frontier membership changes only if g changed; safe-only changes keep clusters intact.
+        if not np.any(diff_g):
+            self.prev_safe = safe.copy()
+            self.last_stats = {
+                'mode': 'safe_only',
+                'reused_clusters': len(self.clusters),
+                'recomputed_clusters': 0,
+                'reused_vps': 0,
+            }
+            return self.clusters, d_bbox
+
+        gx_d, gy_d = np.nonzero(diff_g)
+        gx0, gx1, gy0, gy1 = int(gx_d.min()), int(gx_d.max()), int(gy_d.min()), int(gy_d.max())
+        # Physical ROI padding: 1 cluster span + 2 cells for 8-connected frontier dilation.
+        pad = int(math.ceil(max_size_m / res)) + 2
+        rx0 = max(0, gx0 - pad)
+        rx1 = min(nx, gx1 + pad + 1)
+        ry0 = max(0, gy0 - pad)
+        ry1 = min(ny, gy1 + pad + 1)
+
+        # If dirty ROI already covers >65% of grid area, full extraction is simpler and avoids border splits.
+        roi_area = (rx1 - rx0) * (ry1 - ry0)
+        use_full = (roi_area * 100 >= nx * ny * 65)
+        fresh = None
+        if not use_full:
+            roi_clusters, touches_border = _extract_roi(rx0, rx1, ry0, ry1)
+            if not touches_border:
+                roi_bbox = (rx0, rx1 - 1, ry0, ry1 - 1)
+                kept = [cl for cl in self.clusters if not self._bbox_intersects(cl['cell_bbox'], roi_bbox)]
+                self.clusters = sorted(kept + roi_clusters, key=lambda c: c['cell_bbox'])
+                self.prev_g = g.g.copy()
+                self.prev_safe = safe.copy()
+                self.last_stats = {
+                    'mode': 'incremental_roi',
+                    'reused_clusters': len(kept),
+                    'recomputed_clusters': len(roi_clusters),
+                    'reused_vps': 0,
+                }
+                return self.clusters, d_bbox
+
+        # Fallback to full extraction when a frontier spans the ROI border or ROI is huge,
+        # while still preserving vp_cache on clusters outside the viewpoint-dirty bbox.
+        fresh, _ = _extract_roi(0, nx, 0, ny)
+        old_by_bbox = {cl['cell_bbox']: cl for cl in self.clusters if cl.get('vp_cache') is not None}
+        reused_c = 0
+        for cl in fresh:
+            old = old_by_bbox.get(cl['cell_bbox'])
+            if old is not None and len(old['cells']) == len(cl['cells']):
+                cl['vp_cache'] = old['vp_cache']
+                reused_c += 1
+        self.clusters = fresh
+        self.prev_g = g.g.copy()
+        self.prev_safe = safe.copy()
+        self.last_stats = {
+            'mode': 'full_with_vp_reuse',
+            'reused_clusters': reused_c,
+            'recomputed_clusters': len(fresh) - reused_c,
+            'reused_vps': 0,
+        }
+        return self.clusters, d_bbox
+
+
 class FrontierPolicy:
     """Standard 2D FUEL frontier clustering, stand-off sampling, and open-loop ATSP policy."""
 
@@ -108,6 +277,7 @@ class FrontierPolicy:
         self._tour_path_lengths = {}
         self._candidate_pools = {}
         self._attempt_csr_cache = {}
+        self._fis_cache = IncrementalFISCache()
 
     @staticmethod
     def _get_esdf_obs(g):
@@ -1368,17 +1538,102 @@ class FrontierPolicy:
 
         res = float(g.res)
         primary_min = int(g.s.get('fuel_min_cluster_cells', max(8, round(0.40 / res))))
+        max_size_m = float(g.s.get('fuel_cluster_max_size_m', 1.5))
 
-        clusters = self._extract_frontier_clusters(g, primary_min)
+        fis = self._fis_cache
+        clusters, vp_dirty_bbox = fis.update_clusters(g, safe, primary_min, max_size_m)
+        self.groups = len(clusters)
+
+        # Physical viewpoint invalidation radius = view_range_m + d_max (exact max LOS + standoff support).
+        view_r = float(g.s.get('view_range_m', 3.5))
+        d_min = float(g.s.get('fuel_standoff_min_m', 1.0))
+        d_max = float(g.s.get('fuel_standoff_max_m', min(2.2, 0.78 * view_r)))
+        if d_max < d_min + 0.15:
+            d_max = d_min + 0.30
+        min_travel = float(g.s.get('fuel_min_travel_m', 0.35))
+        vp_margin_cells = int(math.ceil((view_r + d_max) / res)) + 1
+        vp_dirty_exp = (
+            (vp_dirty_bbox[0] - vp_margin_cells, vp_dirty_bbox[1] + vp_margin_cells,
+             vp_dirty_bbox[2] - vp_margin_cells, vp_dirty_bbox[3] + vp_margin_cells)
+            if vp_dirty_bbox is not None else None
+        )
+        n_attempts = len(self.attempts)
+        # Physical influence radius of a new observation attempt: 1.35 m seen radius + d_max + cluster span.
+        att_radius2 = (1.35 + d_max + max_size_m) ** 2
+
         frontier_vps = []
+        reused_vps = 0
         for cluster_index, cl in enumerate(clusters):
-            vp = self._sample_cluster_viewpoint(
-                g, cl, parent, safe, esdf_obs, p2,
-                attempt_pts=attempt_pts, cancel_event=cancel_event,
-            )
+            vp = None
+            cached = cl.get('vp_cache')
+            if cached is not None:
+                c_ordered, c_att_len, c_last_xy = cached
+                dirty_geo = (vp_dirty_exp is not None and IncrementalFISCache._bbox_intersects(cl['cell_bbox'], vp_dirty_exp))
+                att_changed = False
+                if c_att_len != n_attempts:
+                    if n_attempts < c_att_len:
+                        att_changed = True
+                    else:
+                        cx_m, cy_m = float(cl['centroid'][0]), float(cl['centroid'][1])
+                        for a_idx in range(c_att_len, n_attempts):
+                            ax, ay = float(self.attempts[a_idx][0][0]), float(self.attempts[a_idx][0][1])
+                            if (ax - cx_m) ** 2 + (ay - cy_m) ** 2 <= att_radius2:
+                                att_changed = True
+                                break
+                elif n_attempts > 0 and c_last_xy is not None:
+                    ax, ay = float(self.attempts[-1][0][0]), float(self.attempts[-1][0][1])
+                    if abs(ax - c_last_xy[0]) > 1e-6 or abs(ay - c_last_xy[1]) > 1e-6:
+                        cx_m, cy_m = float(cl['centroid'][0]), float(cl['centroid'][1])
+                        if (ax - cx_m) ** 2 + (ay - cy_m) ** 2 <= att_radius2:
+                            att_changed = True
+                if not dirty_geo and not att_changed:
+                    # Validate cached candidates against current reachability, visits, and min_travel from p2.
+                    valid_ordered = []
+                    stale_visit = False
+                    for item in c_ordered:
+                        c = item['cell']
+                        if not safe[c] or c not in parent:
+                            continue
+                        if float(g.visits[c]) != float(item['revisit']):
+                            stale_visit = True
+                            break
+                        d_eu = math.hypot(float(item['point'][0]) - float(p2[0]), float(item['point'][1]) - float(p2[1]))
+                        if d_eu < min_travel:
+                            continue
+                        dup = dict(item)
+                        dup['distance'] = float(d_eu)
+                        valid_ordered.append(dup)
+                    if not stale_visit and valid_ordered:
+                        d_pref_fis = 0.5 * (d_min + d_max)
+                        valid_ordered.sort(
+                            key=lambda v: (
+                                v['fov_cnt'],
+                                round(min(v['obs_clr'], 0.50), 2),
+                                -v['revisit'],
+                                -abs(v['standoff_m'] - d_pref_fis),
+                                -v['distance'],
+                            ),
+                            reverse=True,
+                        )
+                        pkey = (id(cl), g.version, getattr(g, 'cover_version', 0))
+                        self._candidate_pools[pkey] = valid_ordered
+                        vp = dict(valid_ordered[0])
+                        reused_vps += 1
+            if vp is None:
+                vp = self._sample_cluster_viewpoint(
+                    g, cl, parent, safe, esdf_obs, p2,
+                    attempt_pts=attempt_pts, cancel_event=cancel_event,
+                )
+                pkey = (id(cl), g.version, getattr(g, 'cover_version', 0))
+                if vp is not None and pkey in self._candidate_pools:
+                    last_xy = (float(self.attempts[-1][0][0]), float(self.attempts[-1][0][1])) if n_attempts > 0 else None
+                    cl['vp_cache'] = (self._candidate_pools[pkey], n_attempts, last_xy)
+                else:
+                    cl['vp_cache'] = None
             if vp is not None:
                 vp['cluster_index'] = cluster_index
                 frontier_vps.append(vp)
+        fis.last_stats['reused_vps'] = reused_vps
 
         # Lazily extract and sample uncovered floor clusters ONLY when all geometric frontiers are exhausted.
         floor_vps = []
@@ -1535,5 +1790,6 @@ class FrontierPolicy:
             'tour_nodes': len(ordered_tour),
             'tour_cost_m': round(float(tour_cost), 3),
             'local_refinement': refinement,
+            'fis_stats': dict(fis.last_stats),
         }
         return chosen['cell']
