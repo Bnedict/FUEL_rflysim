@@ -1,0 +1,358 @@
+{
+  "schema": 1,
+  "mode": "field",
+  "runtime": {
+    "nx_ip": "192.168.151.207",
+    "nx_user": "nvidia",
+    "remote_relative": "drone_ws/j200_search_exp2_codex",
+    "ros_domain": 0,
+    "web_port": 8175,
+    "source_setup_relative": "J200-VSWARM/ros2_env.bash",
+    "startup_timeout": 45,
+    "fcu_url": "/dev/ttyTHS0:921600",
+    "controller_script": "sil_realflight_node.py",
+    "auxiliary_scripts": [
+      "camera_search.py",
+      "diagnostic_recorder.py"
+    ],
+    "sensor_script": "search_sensor_adapter.py"
+  },
+  "source": {
+    "odom_topic": "/gcs_bridge/corrected_odometry",
+    "depth_topic": "/camera/depth/image_rect_raw",
+    "info_topic": "/camera/depth/camera_info",
+    "locked_topic": "/gcs_bridge/relocalization_locked",
+    "status_topic": "/gcs_bridge/localization_status",
+    "bridge_port": 55002,
+    "expected_odom_frame": "world",
+    "expected_body_frame": "base_link",
+    "expected_depth_frame": "camera_depth_optical_frame",
+    "velocity_frame": "world",
+    "pose_is_body_flu": true,
+    "max_stamp_age": 0.25,
+    "pair_skew": 0.08,
+    "mode": "original_j200"
+  },
+  "commissioning": {
+    "expected_fcu_id": 7,
+    "fcu_id_verified": true,
+    "px4_external_vision_verified": false,
+    "rc_takeover_verified": false,
+    "floor_origin_verified": false,
+    "camera_extrinsics_verified": false,
+    "body_radius_measured_m": null,
+    "body_T_depth_optical": [
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.06373999998718499
+      ],
+      [
+        -1.0,
+        0.0,
+        0.0,
+        0.03852000012248755
+      ],
+      [
+        0.0,
+        -1.0,
+        0.0,
+        0.045899999815970656
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "airframe_identity": {
+      "nx_ip": "192.168.151.207",
+      "mavlink_sysid": 7,
+      "camera_serial": "243222075094",
+      "camera_firmware": "5.17.0.10",
+      "identity_source": "CRC-verified passive heartbeat + live RealSense SDK 2026-10-29"
+    },
+    "camera_installation_confirmed": true,
+    "geometry_basis": "original_j200_factory_mount",
+    "reported_propeller_width_m": 0.3,
+    "body_radius_configured_m": 0.2,
+    "envelope_basis": "user_report_with_margin",
+    "rc_basis": "user_confirmed_original_j200_profile",
+    "adaptation_evidence": {
+      "aircraft_ip": "192.168.151.207",
+      "sysid": 7,
+      "camera_serial": "243222075094",
+      "camera_installation": "User confirmed original forward-facing mount unchanged, 2026-10-15",
+      "geometry": "Existing .207 J200 body mount plus current camera SDK depth/IMU transform; matches previous nominal geometry to 1e-5; no precision calibration claimed",
+      "depth_tf_metadata_sha256": "150e4b1d8c76571241069ef1dc81296e06df96aaa051772de625c29ee9ae6a70",
+      "envelope": "Existing .207 user report approx 0.30 m span; radius 0.20 m; map inflation configured per current experiment settings",
+      "rc": "User explicitly requested reusing same J200 RC setup; actual mapping and signal/kill state checked live; no new physical switch test claimed",
+      "operator_acceptance": {
+        "recorded_at_utc": "2026-10-15T06:44:44.249646+00:00",
+        "scope": "207 only: original factory camera mount and same J200 RC profile; deploy and ground validation only; no automatic flight",
+        "user_reply": "批准启用这两项设置",
+        "approved_settings": [
+          "allow_factory_mount_for_flight",
+          "allow_original_rc_profile_for_flight"
+        ],
+        "supply_reply": "地面电源，不是电池，设备没有问题，修好后再用电池做测试",
+        "height": "Operator adjustable on Web before arming, existing 0.6–1.8 m range retained",
+        "preserved": "Battery and live flight readiness checks retained; no physical switch test or camera calibration claimed"
+      },
+      "identity_refresh": "2026-10-29 current camera serial refreshed from SDK; prior .207 factory-mount/RC acceptance retained"
+    },
+    "allow_factory_mount_for_flight": true,
+    "allow_original_rc_profile_for_flight": true
+  },
+  "flight": {
+    "height": 0.4,
+    "max_vel": 0.2,
+    "max_acc": 0.25,
+    "fence": 2.5,
+    "z_max": 2.2,
+    "pose_timeout": 0.5,
+    "depth_timeout": 0.5,
+    "cmd_timeout": 0.25,
+    "arrival_distance": 0.12,
+    "arrival_speed": 0.1,
+    "arrival_dwell": 0.35,
+    "start": [
+      0.0,
+      0.0
+    ],
+    "goal": [
+      0.0,
+      0.0
+    ]
+  },
+  "camera": {
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "near": 0.25,
+    "far": 5.0
+  },
+  "map": {
+    "resolution": 0.05,
+    "size": [
+      8.0,
+      8.0,
+      3.0
+    ],
+    "inflation": 0.15,
+    "planning_horizon": 3.0,
+    "skip_pixel": 4,
+    "preview_body_radius_m": 0.3
+  },
+  "safety": {
+    "frame_residual_m": 0.3,
+    "frame_yaw_residual_rad": 0.25,
+    "jump_distance_m": 0.25,
+    "jump_yaw_rad": 0.25,
+    "ground_link_timeout": 3.0,
+    "ground_link_land_timeout": 20.0,
+    "stable_seconds": 5.0,
+    "flight_hold_reason": "207 本轮原视觉链路尚未确认；需实时定位、融合及地面检查通过",
+    "ground_stability_blocks_takeoff": false,
+    "incident_recovery_by_confirmation": true,
+    "incident_recovery_reason": "207 本轮原视觉链路尚未确认；需实时定位、融合及地面检查通过",
+    "web_pointcloud_enabled": false,
+    "initialization_gyro_bias_limit_rad_s": 0.1
+  },
+  "ground_mapping": {
+    "imu_topic": "/camera/imu",
+    "left_info_topic": "/camera/infra1/camera_info",
+    "right_info_topic": "/camera/infra2/camera_info",
+    "odom_topic": "/vins_fusion/imu_propagate",
+    "vins_config_relative": "src/vins-fusion-gpu/config/FS-J200/FS-J200_stereo_imu_config.yaml",
+    "max_stamp_age_s": 0.8,
+    "pair_skew_s": 0.15,
+    "publish_hz": 5.0,
+    "skip_pixel": 8,
+    "voxel_ttl_s": 8.0,
+    "max_voxels": 45000,
+    "use_gpu_flow": true,
+    "fixed_exposure_us": null,
+    "realtime_visual_queue": true
+  },
+  "startup_vio": {
+    "mount_config_relative": "src/gcs_bridge/config/gcs_bridge_ros2.yaml",
+    "publish_hz": 50.0,
+    "health": {
+      "qualification_s": 60.0,
+      "ground_drift_limit_m": 0.05,
+      "ground_rotation_limit_rad": 0.05,
+      "min_features": 20,
+      "feature_timeout_s": 0.5
+    }
+  },
+  "external_vision": {
+    "mode": "ground_validation",
+    "pose_std": [
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.1
+    ],
+    "twist_std": [
+      0.15,
+      0.15,
+      0.15,
+      0.1,
+      0.1,
+      0.1
+    ],
+    "covariance_verified": false
+  },
+  "original_j200": {
+    "origin": "current_body_pose",
+    "auto_start_localization": true,
+    "operator_confirm_required": true
+  },
+  "search": {
+    "exploration_policy": "sil_frontier_handover",
+    "target": "ET10",
+    "max_duration_s": 0.0,
+    "step_m": 1.2,
+    "map_timeout_s": 1.0,
+    "hover_dwell_s": 2.0,
+    "flight_commissioned": false,
+    "camera_status_timeout_s": 1.5,
+    "model_manifest": "target_model.json",
+    "bounds_m": [
+      -2.0,
+      -2.0,
+      2.0,
+      2.0
+    ],
+    "enable_front_rgb": false,
+    "front_topic": "/camera/infra1/image_rect_raw",
+    "front_info_topic": "/camera/infra1/camera_info",
+    "front_modality": "infrared_mono8",
+    "ground_power_source": "battery",
+    "target_control": "image_servo",
+    "pure_exploration_mode": false,
+    "sil_planner": {
+      "planning_mode": "sync",
+      "trajectory_type": "bspline",
+      "continuous_handover": false,
+      "look_while_flying": true,
+      "no_directed_scan": false,
+      "directed_scan_early_stop": true,
+      "global_tour": false,
+      "route_search": "bfs",
+      "frontier_rays": 24,
+      "ray_step_cells": 1.0,
+      "view_range_m": 3.0,
+      "floor_view_radius_m": 0.65,
+      "minimum_view_gain": 2.5,
+      "soft_clearance_m": 0.1,
+      "continuous_horizon_m": 2.5,
+      "max_jerk": 0.6,
+      "observation_radius_m": 2.0,
+      "observation_max_turn_deg": 120.0,
+      "observation_turn_rate": 0.45,
+      "observation_min_gain": 5.0,
+      "scan_rate": 0.35,
+      "handover_max_late_s": 0.08,
+      "handover_lead_s": 0.35,
+      "handover_explore_lead_min_s": 0.35,
+      "handover_target_shift_m": 0.2,
+      "handover_max_heading_deg": 40.0,
+      "preplan_remaining_s": 1.2,
+      "preplan_min_s": 0.85,
+      "preplan_max_s": 1.6,
+      "preplan_margin_s": 0.3,
+      "braking_reaction_s": 0.1,
+      "max_track_error_m": 0.25,
+      "speed_tiers": {
+        "tier1_low": {
+          "max_vel": 0.2,
+          "max_acc": 0.25,
+          "max_jerk": 0.6,
+          "handover_min_speed_mps": 0.07,
+          "handover_max_track_err_m": 0.14,
+          "handover_max_dist_to_end_m": 0.75,
+          "preplan_distance_m": 0.45
+        },
+        "tier2_mid": {
+          "max_vel": 0.35,
+          "max_acc": 0.4,
+          "max_jerk": 1.0,
+          "handover_min_speed_mps": 0.1,
+          "handover_max_track_err_m": 0.18,
+          "handover_max_dist_to_end_m": 1.05,
+          "preplan_distance_m": 0.6
+        },
+        "tier3_fast": {
+          "max_vel": 0.5,
+          "max_acc": 0.55,
+          "max_jerk": 1.4,
+          "handover_min_speed_mps": 0.12,
+          "handover_max_track_err_m": 0.2,
+          "handover_max_dist_to_end_m": 1.35,
+          "preplan_distance_m": 0.75
+        }
+      },
+      "local_view_refinement": {
+        "enabled": true,
+        "max_frontiers": 3,
+        "max_viewpoints_per_frontier": 3,
+        "min_gain_ratio": 0.8,
+        "budget_ms": 15.0
+      },
+      "yaw_planner": {
+        "enabled": true,
+        "max_rate_rad_s": 0.65,
+        "max_acc_rad_s2": 0.8,
+        "segments": 10,
+        "lookahead_s": 0.45
+      }
+    },
+    "visual_servo": {
+      "direction_verified": false,
+      "image_to_body_flu": null,
+      "min_frames": 8,
+      "fresh_s": 0.65,
+      "min_span_s": 1.2,
+      "center_tolerance": 0.1,
+      "gain_m_s": 0.14,
+      "max_speed_m_s": 0.1,
+      "max_acc_m_s2": 0.12,
+      "max_reference_lead_m": 0.12,
+      "max_tilt_rad": 0.12,
+      "max_vertical_speed_m_s": 0.06,
+      "max_tracking_s": 25.0,
+      "lost_wait_s": 2.0,
+      "front_max_travel_m": 0.45,
+      "front_timeout_s": 8.0,
+      "front_speed_m_s": 0.06,
+      "front_yaw_gain": 0.18,
+      "front_yaw_rate_rad_s": 0.12,
+      "front_camera_body_yaw_rad": 0.0,
+      "front_cooldown_s": 6.0
+    },
+    "operation_mode": "supervised_trial",
+    "supervised_trial": {
+      "enabled": true,
+      "aircraft_ip": "192.168.151.207",
+      "operator_request": "2026-12-01 7号机 .207 独立 SIL 连续交接实飞版；保留 EGO 3D 概率建图与原机安全保护，由操作者手动分级验证。",
+      "aircraft_profiles": {
+        "192.168.151.207": {
+          "operator_request": "2026-12-01 7号机 .207 独立 SIL 连续交接实飞版；保留 EGO 3D 概率建图与原机安全保护，由操作者手动分级验证。"
+        }
+      },
+      "model": {
+        "sha256": "6fa38f15596b8d944c8c1145f74626a170fc59566712f93a2eb1085d2de3d587",
+        "confidence": 0.4,
+        "input_size": 512
+      },
+      "recognition_backend": "joint_yolov8n_yoloe26s_dinov3"
+    },
+    "web_camera_preview_enabled": true
+  }
+}

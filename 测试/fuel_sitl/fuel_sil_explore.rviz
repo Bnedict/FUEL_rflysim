@@ -1,0 +1,65 @@
+Panels:
+  - Class: rviz/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz/Grid
+      Enabled: true
+      Name: Grid
+      Plane Cell Count: 20
+      Cell Size: 1
+    - Class: rviz/PointCloud2
+      Enabled: true
+      Name: FUEL Global Map
+      Topic: /map_generator/global_cloud
+      Size (m): 0.08
+      Style: Flat Squares
+      Alpha: 0.35
+      Color Transformer: AxisColor
+    - Class: rviz/PointCloud2
+      Enabled: true
+      Name: Local Sensed Cloud
+      Topic: /pcl_render_node/cloud
+      Size (m): 0.08
+      Style: Flat Squares
+      Color: 0; 220; 120
+    - Class: rviz/Marker
+      Enabled: true
+      Name: Quadrotor Mesh
+      Marker Topic: /odom_visualization/robot
+    - Class: rviz/Path
+      Enabled: true
+      Name: Active B-Spline
+      Topic: /sil_explore/active_traj
+      Color: 255; 60; 0
+      Line Style: Billboards
+      Line Width: 0.06
+    - Class: rviz/Path
+      Enabled: true
+      Name: Executed Path
+      Topic: /sil_explore/executed_path
+      Color: 0; 180; 255
+      Line Style: Billboards
+      Line Width: 0.04
+    - Class: rviz/Marker
+      Enabled: true
+      Name: Handover Point
+      Marker Topic: /sil_explore/handover_marker
+  Global Options:
+    Background Color: 35; 38; 44
+    Fixed Frame: world
+    Frame Rate: 30
+  Views:
+    Current:
+      Class: rviz/Orbit
+      Distance: 16
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 1
+      Pitch: 0.85
+      Yaw: 0.78
+Window Geometry:
+  Height: 820
+  Width: 1200

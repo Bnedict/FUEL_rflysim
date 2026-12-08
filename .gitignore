@@ -1,0 +1,30 @@
+# Python 字节码与测试缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# 运行记录与测试日志产物
+运行记录/
+hitl_*_logs/
+*.log
+*.jsonl
+*.tmp
+
+# 构建与编译产物
+build/
+build_*/
+dist/
+*.egg-info/
+*.o
+*.obj
+*.so
+*.pyd
+*.dll
+
+# IDE 与系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

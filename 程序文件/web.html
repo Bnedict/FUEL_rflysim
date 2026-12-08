@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>J200 (.207) · Codex视点与航向优化版</title><link rel="stylesheet" href="/nav.css?v=20261201-sil-rf"><style>
+.pure-banner{display:none;background:#b91c1c;color:#fff;font-weight:600;padding:4px 10px;border-radius:6px;font-size:12px}
+.pure-banner.on{display:inline-flex;align-items:center;gap:6px}
+.sil-card label{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0;font-size:13px}
+.sil-card select{min-width:140px;padding:4px 6px}
+.sil-stats{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;font-size:12px}
+.sil-stats div{background:rgba(128,128,128,.08);padding:6px;border-radius:6px}
+.sil-stats b{display:block;font-size:13px;margin-top:2px}
+</style></head>
+<body>
+<header class="topbar">
+ <div class="brand"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="4"/><circle cx="24" cy="8" r="4"/><circle cx="8" cy="24" r="4"/><circle cx="24" cy="24" r="4"/><path d="m11 11 10 10m0-10L11 21"/></g></svg><div><h1>自主探索与目标搜寻</h1><p>J200 (.207) · Codex视点与航向优化版 (:8175)</p></div></div>
+ <div class="connections"><span class="pill" id="fcuPill"><i></i><span>等待飞控</span></span><span class="pill" id="visualPill"><i></i><span>等待定位</span></span><span class="pill" id="cameraPill"><i></i><span>等待相机</span></span><span class="pill battery-pill" id="batteryPill" role="status">电量 --% · -- V</span><span class="pill target-result" id="targetResult" role="status" aria-live="polite">ET10 · 尚未确认找到</span><span class="pure-banner" id="pureBanner" role="alert">⚠ 纯探索首飞模式（已跳过识别模型检查）</span></div>
+ <button class="btn pause quick-stop" data-action="stop" disabled>Ⅱ 暂停悬停</button>
+ <span class="sim-tag" id="operationMode">实飞 · SIL连续交接</span><time id="clock" class="mono">--:--:--</time>
+</header>
+<main class="workspace">
+ <aside class="console-sidebar" aria-label="任务与飞行控制面板">
+  <div class="console-content">
+   <section class="card mission-card">
+    <header class="step-head"><span class="num">1</span><h2>飞机与定位</h2></header>
+    <div class="aircraft"><svg class="aircraft-icon" viewBox="0 0 32 32" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8" cy="8" r="4"/><circle cx="24" cy="8" r="4"/><circle cx="8" cy="24" r="4"/><circle cx="24" cy="24" r="4"/><path d="m11 11 10 10m0-10L11 21"/></g></svg><div><b>J200 · 7号机 (.207)</b><span id="armState">未连接</span></div><span class="tag" id="mode">--</span></div>
+    <div class="coordinates mono"><div><span>X</span><b id="px">--</b></div><div><span>Y</span><b id="py">--</b></div><div><span>高度</span><b id="pz">--</b><small>m</small></div></div>
+    <div class="battery-reading"><span>飞控电量</span><b id="batteryValue" class="mono">--% · -- V</b><p id="batteryStatus">等待电池数据</p></div>
+    <details class="checks-box" open><summary>原 J200 定位 · 确认本轮起点</summary><div class="actions localization-actions"><button class="btn" data-action="localize">重新定位</button><button class="btn" data-action="confirm">确认本轮定位</button></div><p class="reason">落地上锁并静止后，先重新定位，准备好后确认本轮起点。不会自动起飞。</p></details>
+    <details class="checks-box"><summary>地面重启与恢复</summary><button class="btn block" data-action="restart_ground">地面重启（定位与搜寻程序）</button><p id="restartStatus" class="reason"></p></details>
+    <details class="checks-box visual-directions"><summary>下视方向核对 · 地面一次确认</summary><form id="directionForm"><label>物体往机头移动，画面中往<select id="noseDirection" required><option value="">请选择</option><option value="up">上</option><option value="down">下</option><option value="left">左</option><option value="right">右</option></select></label><label>物体往机体左侧移动，画面中往<select id="leftDirection" required><option value="">请选择</option><option value="up">上</option><option value="down">下</option><option value="left">左</option><option value="right">右</option></select></label><button id="saveDirection" class="btn block">保存实际观察方向</button></form><p id="axisStatus" class="reason">等待下视相机</p></details>
+   </section>
+   <section class="card sil-card">
+    <header class="step-head"><span class="num">S</span><h2>SIL 连续交接内核</h2><span class="tag">仅地面可切</span></header>
+    <label>规划模式<select id="silPlanMode"><option value="sync">同步规划（首飞推荐）</option><option value="preplan">异步连续（C2交接）</option></select></label>
+    <label>轨迹后端<select id="silTrajType"><option value="bspline" selected>三次均匀 B 样条</option><option value="bezier">五次 Bézier</option></select></label>
+    <label>任务模式<select id="silPureMode"><option value="false" selected>完整搜寻 (ET10)</option><option value="true">纯探索首飞模式</option></select></label>
+    <button id="btnYawMode" class="btn block" type="button">航向模式：偏航转头</button>
+    <p id="yawModeMsg" class="reason">点击切换：偏航转头（观测视点） / 跟随航线方向（地面可切）</p>
+    <button id="applySilMode" class="btn primary wide" type="button">应用内核模式（地面）</button>
+    <p id="silModeMsg" class="reason">EGO 3D 概率建图 + SIL B 样条连续交接</p>
+    <div class="sil-stats mono">
+      <div><span>总膨胀 / 未知包络</span><b id="silClearance">-- / -- cm</b></div>
+      <div><span>交接（成功 / 尝试）</span><b id="silHandoverStat">0 / 0</b></div>
+      <div><span>单次规划耗时</span><b id="silPlanMs">-- ms</b></div>
+      <div><span>50Hz 抖动 p99 / max</span><b id="silJitterMs">-- / -- ms</b></div>
+    </div>
+   </section>
+   <section class="card field-parameters">
+    <header class="step-head"><span class="num">2</span><h2>探索参数</h2><span class="tag">地面设置</span></header>
+    <form id="parameters"><label>飞行高度（米）<input id="heightInput" type="number" min="0.3" max="2" step="0.05" required></label><label>飞行速度（米/秒）<input id="speedInput" type="number" min="0.05" max="0.5" step="0.05" required></label><label>总障碍膨胀（厘米）<input id="inflationInput" type="number" min="10" max="30" step="1" required></label><button id="applyParameters" class="btn primary wide">应用参数</button></form><p id="effective" class="reason"></p>
+    <div class="search-area"><div class="subsection-head"><h3>矩形探索范围</h3><span class="tag">相对本轮起点</span></div><form id="searchAreaForm"><div class="range-fields"><label>前方（米）<input id="rangeFront" type="number" min="0.3" step="0.1" required></label><label>后方（米）<input id="rangeBack" type="number" min="0.3" step="0.1" required></label><label>左侧（米）<input id="rangeLeft" type="number" min="0.3" step="0.1" required></label><label>右侧（米）<input id="rangeRight" type="number" min="0.3" step="0.1" required></label></div><button id="applySearchArea" class="btn primary wide">应用探索范围</button></form><p id="searchAreaStatus" class="reason">等待飞机端探索范围</p><p id="searchAreaLimits" class="reason"></p></div>
+   </section>
+   <section class="card target-card">
+    <header class="step-head"><span class="num">M</span><h2>目标搜寻</h2><span class="tag">ET10</span></header>
+    <div class="state-line"><i id="stateDot" class="state-dot"></i><h2 id="status">等待连接</h2></div><p class="reason" id="reason">请先运行一键启动</p>
+    <div class="task-stats"><div><span>搜索用时</span><b id="elapsed">0 <small>s</small></b></div><div><span>飞行速度</span><b id="speed">-- <small>m/s</small></b></div></div>
+    <div class="target-name"><span class="target-symbol" aria-hidden="true">⌖</span><div><b>ET10 遥控器</b><p>真实双相机 · <span id="modelState">等待模型状态</span></p></div></div><div class="strategy"><span class="strategy-dot"></span><span id="observationHint">EGO 概率建图 · SIL B 样条</span></div><p id="centeringStatus" class="reason">图像居中状态</p><p id="recognitionStatus" class="reason" aria-live="polite">等待两路识别状态</p>
+    <div class="progress-label"><span>下视目标复核</span><b id="evidenceCount">0 / 8 帧</b></div><div class="progress-track"><i id="evidenceBar"></i></div><div class="progress-label"><span>目标上方稳定悬停</span><b id="dwellCount">0.0 / 2.0 s</b></div><div class="progress-track"><i id="dwellBar"></i></div>
+   </section>
+  </div>
+  <section class="card controls flight-dock" aria-label="固定飞行控制区">
+   <header class="step-head"><span class="num">3</span><h2>飞行控制</h2></header>
+   <div class="actions"><button class="btn takeoff" data-action="takeoff" disabled><span>↑</span> 起飞并悬停</button><button class="btn primary" data-action="explore" disabled><span>▶</span> 开始探索</button><button class="btn pause wide" data-action="stop" disabled><span>Ⅱ</span> 暂停并悬停 <kbd>Esc</kbd></button><button class="btn wide" data-action="land" disabled><span>↓</span> 原地降落</button></div>
+   <div class="operation-status" tabindex="0"><p class="next-hint" id="nextHint">等待环境就绪</p><div class="notice" id="executionNotice" role="status"></div><div class="notice" id="notice" role="status">启动环境不会自动起飞。</div></div>
+  </section>
+ </aside>
+ <section class="maps-area" id="mapsArea">
+  <div class="map-grid" id="mapGrid">
+ <section class="map-panel">
+  <div class="map-header"><div><span class="eyebrow" id="mapEyebrow">EGO 3D 概率建图 + SIL B 样条连续交接</span><h2 id="mapTitle">目标搜寻观察图</h2></div><div class="coverage"><b id="coverageValue">0</b><span id="coverageLabel">已探索取景网格</span></div></div>
+  <div class="map-viewport" id="mapViewport"><canvas id="map" width="720" height="720"></canvas><div id="offline" class="offline"><b>等待环境连接</b><span>双击目录“一键启动.bat”</span></div>
+  <footer class="map-footer"><div class="legend"><span><i class="unknown"></i>完全未知</span><span><i class="partial"></i>部分观察</span><span><i class="free"></i>已探索</span><span><i class="obstacle"></i>障碍</span><span><i class="search-border"></i>探索范围</span><span><i class="trace"></i>实际轨迹</span><span><i class="candidate"></i>候选目标</span></div><div class="map-note"><span id="mapNote">规划安全集 ⊆ 执行安全集</span><span id="routeCount">路径段 0</span></div></footer></div>
+ </section>
+ </div></section>
+ <aside class="camera-sidebar" aria-label="前视与下视识别画面">
+  <div class="camera-toolbar"><span>双相机识别画面</span><label class="preview-rate">帧率<select id="previewFps"><option value="1">1 帧/秒</option><option value="2" selected>2 帧/秒</option></select></label><button id="previewToggle" class="btn" aria-pressed="true">暂停图像</button></div>
+  <section class="camera-card feed-stale" id="frontCard"><header class="camera-header"><div><h2>前视图像</h2><span>双目红外</span></div><span class="feed-status" id="frontStatus">等待画面</span><button class="btn fullscreen-button" data-fullscreen="front">⛶</button></header><div class="camera-frame"><img id="front" alt="前视图像" hidden><div id="frontPlaceholder" class="feed-placeholder">正在连接相机预览</div></div><footer class="camera-info" id="frontInfo">等待检测</footer></section>
+  <section class="camera-card feed-stale" id="downCard"><header class="camera-header"><div><h2>下视图像</h2><span>USB 彩色</span></div><span class="feed-status" id="downStatus">等待画面</span><button class="btn fullscreen-button" data-fullscreen="down">⛶</button></header><div class="camera-frame"><img id="down" alt="下视图像" hidden><div id="downPlaceholder" class="feed-placeholder">正在连接相机预览</div></div><footer class="camera-info" id="downInfo">等待检测</footer></section>
+ </aside>
+</main>
+<script src="/nav.js?v=20261118-found-dialog"></script>
+<script src="/camera_preview.js?v=20261116-live-front"></script>
+<script src="/web_overlay.js?v=20261201-sil-rf"></script>
+</body></html>
